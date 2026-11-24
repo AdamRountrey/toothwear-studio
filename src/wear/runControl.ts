@@ -1,7 +1,7 @@
 import type { VegetationSettings, WearSnapshot } from "./engine";
 import type { WearRequest } from "./protocol";
 
-export type JawMotion = "closing" | "fixed";
+export type JawMotion = "closing" | "hinge" | "fixed";
 export interface GeometricRunSettings {
   jawMotion: JawMotion;
   target: number;
@@ -22,8 +22,8 @@ export function geometricRunComplete(snapshot: WearSnapshot, settings: Geometric
   return snapshot.closure >= settings.target - 1e-8 || snapshot.materialExhausted;
 }
 
-export function nextGeometricWearRequest(snapshot: WearSnapshot, settings: GeometricRunSettings):
-  Extract<WearRequest, { type: "advance" | "vegetation" }> | null {
+export function nextGeometricWearRequest(snapshot: WearSnapshot, settings: GeometricRunSettings, continuous = false):
+  Extract<WearRequest, { type: "advance" | "vegetation" | "hinge-run" }> | null {
   if (geometricRunComplete(snapshot, settings)) return null;
   if (settings.jawMotion === "fixed") {
     if (!settings.vegetation || !Number.isFinite(settings.pullTarget) || settings.pullTarget <= 0
@@ -35,5 +35,7 @@ export function nextGeometricWearRequest(snapshot: WearSnapshot, settings: Geome
   if (!Number.isFinite(settings.target) || !Number.isFinite(settings.step) || settings.step <= 0) return null;
   const target = Math.min(settings.target, snapshot.closure + settings.step);
   if (!(target > snapshot.closure)) return null;
+  if (continuous && settings.jawMotion === "hinge")
+    return { type: "hinge-run", target: settings.target, step: settings.step, share: settings.share };
   return { type: "advance", target, share: settings.share, vegetation: settings.vegetation };
 }

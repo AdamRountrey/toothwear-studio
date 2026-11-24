@@ -76,6 +76,8 @@ export interface Interval {
 }
 
 export interface WearColumn {
+  /** Physical volume per unit of solver travel; omitted for Cartesian columns. */
+  volumePerTravel?: number;
   upper: Interval[];
   lower: Interval[];
   upperStart: number;
@@ -189,11 +191,13 @@ export interface WearSurface {
 interface Bounds {
   minX: number;
   maxX: number;
+  minY: number;
+  maxY: number;
   minZ: number;
   maxZ: number;
 }
 
-function validateGeometry(geometry: WearGeometry, label: string): Bounds {
+export function validateGeometry(geometry: WearGeometry, label: string): Bounds {
   const { positions, indices } = geometry;
   if (!positions.length || positions.length % 3 !== 0) {
     throw new Error(`${label} positions must contain complete XYZ vertices.`);
@@ -201,7 +205,7 @@ function validateGeometry(geometry: WearGeometry, label: string): Bounds {
   if ((indices ? indices.length : positions.length / 3) % 3 !== 0) {
     throw new Error(`${label} geometry must contain complete triangles.`);
   }
-  const bounds: Bounds = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+  const bounds: Bounds = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity, minZ: Infinity, maxZ: -Infinity };
   for (let i = 0; i < positions.length; i += 3) {
     const x = positions[i], y = positions[i + 1], z = positions[i + 2];
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
@@ -209,6 +213,8 @@ function validateGeometry(geometry: WearGeometry, label: string): Bounds {
     }
     bounds.minX = Math.min(bounds.minX, x);
     bounds.maxX = Math.max(bounds.maxX, x);
+    bounds.minY = Math.min(bounds.minY, y);
+    bounds.maxY = Math.max(bounds.maxY, y);
     bounds.minZ = Math.min(bounds.minZ, z);
     bounds.maxZ = Math.max(bounds.maxZ, z);
   }
@@ -278,7 +284,16 @@ export function sampleSolidColumns(
     if (triangle % 8192 === 0) progress(triangle / triangleCount);
   }
 
-  const columns: Interval[][] = new Array(nx * nz);
+  const result = solidIntervalsFromHits(hits, epsilon);
+  progress(1);
+  return result;
+}
+
+export function solidIntervalsFromHits(
+  hits: Array<Array<{ y: number; direction: number }> | undefined>,
+  epsilon: number
+): { columns: Interval[][]; openColumns: number } {
+  const columns: Interval[][] = new Array(hits.length);
   let openColumns = 0;
   for (let cell = 0; cell < hits.length; cell++) {
     const ray = hits[cell];
@@ -312,7 +327,6 @@ export function sampleSolidColumns(
       }
     }
   }
-  progress(1);
   return { columns, openColumns };
 }
 
@@ -340,15 +354,35 @@ export function prepareWear(
   const epsilon = spacing * 1e-8;
   const upperRaster = sampleSolidColumns(upper, grid, epsilon, fraction => onProgress?.(fraction * 0.45, "Sampling upper row"));
   const lowerRaster = sampleSolidColumns(lower, grid, epsilon, fraction => onProgress?.(0.45 + fraction * 0.45, "Sampling lower row"));
+  return prepareWearColumns(grid, upperRaster, lowerRaster, options);
+}
+
+/** Prepare the same interval-contact problem for straight or circular paths. */
+export function prepareWearColumns(
+  grid: WearGrid,
+  upperRaster: ReturnType<typeof sampleSolidColumns>,
+  lowerRaster: ReturnType<typeof sampleSolidColumns>,
+  options: PrepareWearOptions,
+  referenceRadius?: number
+): WearState {
+  const { nx, nz, spacing } = grid;
+  const { contactSpread = 0, chipThickness = 0, autoOpen = false, startingGap = null, onProgress } = options;
+  const epsilon = spacing * 1e-8;
   const columns: WearColumn[] = new Array(nx * nz);
   let initialUpperVolume = 0, initialLowerVolume = 0;
   let sampledUpperColumns = 0, sampledLowerColumns = 0, opposingColumns = 0;
   let minGap = Infinity, recommendedVegetationCenterY = 0;
-  const area = spacing * spacing;
   for (let cell = 0; cell < columns.length; cell++) {
     const upperIntervals = upperRaster.columns[cell], lowerIntervals = lowerRaster.columns[cell];
     columns[cell] = { upper: upperIntervals, lower: lowerIntervals, upperStart: 0, lowerEnd: lowerIntervals.length - 1,
       initiallyOpposing: !!upperIntervals.length && !!lowerIntervals.length, upperVegetationCuts: [], lowerVegetationCuts: [] };
+    let area = spacing * spacing;
+    if (referenceRadius !== undefined) {
+      // Cylindrical sector volume: r dr dz dθ, with solver travel = R dθ.
+      const radius = grid.originX + (cell % nx + 0.5) * spacing;
+      area *= radius / referenceRadius;
+      columns[cell].volumePerTravel = area;
+    }
     for (const interval of upperIntervals) initialUpperVolume += (interval.max - interval.min) * area;
     for (const interval of lowerIntervals) initialLowerVolume += (interval.max - interval.min) * area;
     if (upperIntervals.length) sampledUpperColumns++;
@@ -365,8 +399,9 @@ export function prepareWear(
   if (!sampledUpperColumns || !sampledLowerColumns) {
     throw new Error("No closed solid columns could be sampled in one or both rows. Use closed meshes or a finer grid spacing.");
   }
-  if (!opposingColumns) throw new Error("The rows have no opposing sampled XZ columns. Check their alignment or use finer grid spacing.");
+  if (!opposingColumns) throw new Error("The rows have no opposing sampled columns along the closing path. Check their alignment or use finer grid spacing.");
   if (minGap < -epsilon && !autoOpen && startingGap === null) {
+    if (referenceRadius !== undefined) throw new Error("The rows overlap along the closing arc. Enable automatic opening or adjust the row setup.");
     throw new Error("The upper row starts below or inside the lower row in some columns. Enable automatic opening or move the upper row along +Y before preparing.");
   }
   // One rigid translation seats the entire upper row. This is setup, not wear:
@@ -539,7 +574,7 @@ function applyExactContactWear(state: WearState, targetClosure: number, upperWea
   let reachedClosure = state.closure;
   const columns: Array<WearColumn | WearPatch> = state.patches ? state.patches.flat() : state.columns;
   for (const column of columns) {
-    const area = "minX" in column ? (column.maxX-column.minX)*(column.maxZ-column.minZ) : state.grid.spacing ** 2;
+    const area = "minX" in column ? (column.maxX-column.minX)*(column.maxZ-column.minZ) : column.volumePerTravel ?? state.grid.spacing ** 2;
     let closure = state.closure;
     while (column.upperStart < column.upper.length && column.lowerEnd >= 0 && closure < targetClosure) {
       let upper = column.upper[column.upperStart], lower = column.lower[column.lowerEnd];
@@ -551,7 +586,8 @@ function applyExactContactWear(state: WearState, targetClosure: number, upperWea
       closure += gap;
       const upperCapacity = upperWearShare > 0 ? (upper.max - upper.min) / upperWearShare : Infinity;
       const lowerCapacity = lowerWearShare > 0 ? (lower.max - lower.min) / lowerWearShare : Infinity;
-      const contactClosure = Math.min(targetClosure - closure, upperCapacity, lowerCapacity);
+      const remainingTravel = targetClosure - closure;
+      const contactClosure = Math.min(remainingTravel, upperCapacity, lowerCapacity);
       // Step baselines may share unchanged interval records. Copy only the two
       // caps touched by this contact event before updating their exact bounds.
       upper = column.upper[column.upperStart] = { ...upper };
@@ -567,7 +603,9 @@ function applyExactContactWear(state: WearState, targetClosure: number, upperWea
       }
       state.removedUpperVolume += (upper.min - previousUpper) * area;
       state.removedLowerVolume += (previousLower - lower.max) * area;
-      closure += contactClosure;
+      // Preserve the exact requested stop. Adding the final remainingTravel
+      // back to a nonzero first-contact time can round one ULP past target.
+      closure = contactClosure === remainingTravel ? targetClosure : Math.min(targetClosure, closure + contactClosure);
       if (upper.min >= upper.max) column.upperStart++;
       if (lower.max <= lower.min) column.lowerEnd--;
       // Every iteration either reaches the target or consumes a solid interval.

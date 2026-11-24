@@ -16,6 +16,24 @@ const sweep = {
 };
 
 describe("restore run settings", () => {
+  it("restores geometric hinge settings and preserves the translation default for earlier reports", () => {
+    const hinge = { distance: 100, offset: -8 };
+    const settings = { jawMotion: "hinge", hinge, startingGap: 0.1, stopDistance: 2.5, increment: 0.2 };
+    const restored = restoreRunSettings({ settings }, defaults())!;
+    expect(restored).toMatchObject(settings);
+    expect(restoreRunSettings(sweep, restored)).toMatchObject({ jawMotion: "closing", hinge: undefined });
+    for (const invalid of [{ distance: 0, offset: 3 }, { distance: 10, offset: null }, null])
+      expect(() => restoreRunSettings({ settings: { ...settings, hinge: invalid } }, defaults())).toThrow(/hinge/i);
+  });
+  it("restores Gaussian contact spread for a hinge and defaults older hinge runs to exact contact", () => {
+    const saved = { mode: "geometric", settings: { jawMotion: "hinge", hinge: { distance: 100, offset: 25 }, spacing: .25, contactSpread: .5, chipThickness: 0, vegetation: null } };
+    const restored = restoreRunSettings(saved, defaults())!;
+    expect(restored).toMatchObject(saved.settings);
+    const { contactSpread, ...olderSettings } = saved.settings;
+    expect(restoreRunSettings({ settings: olderSettings }, restored)?.contactSpread).toBe(0);
+    for (const invalid of [{ contactSpread: 2 }, { chipThickness: 1 }, { vegetation: { direction: "+x", centerY: 0, thickness: 1, abrasionRate: .5, pullPerClosure: 1 } }])
+      expect(() => restoreRunSettings({ settings: { ...saved.settings, ...invalid } }, defaults())).toThrow();
+  });
   it("round-trips a starting gap and turns seating off for older JSON", () => {
     const current={...defaults(),startingGap:.5};
     expect(restoreRunSettings({settings:{...sweep.settings,startingGap:.1}},current)!.startingGap).toBe(.1);

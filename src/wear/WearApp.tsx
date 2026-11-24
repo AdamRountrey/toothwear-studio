@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowDownToLine, ArrowLeftRight, Check, ChevronRight, Eye, Focus, Layers3, Leaf, LoaderCircle, Move3d, Pause, Play, Rotate3d, RotateCcw, SkipForward, Upload } from "lucide-react";
 import { WearViewport, type WearMesh, type WearView, type WearShading } from "./WearViewport";
 import type { VegetationDirection, VegetationSettings, WearSnapshot } from "./engine";
-import type { ComputePreference, SourceInfo, WearComputeStatus, WearRequest, WearResponse, WearTimings } from "./protocol";
+import type { ComputePreference, HingeFrame, SourceInfo, WearComputeStatus, WearRequest, WearResponse, WearTimings } from "./protocol";
 import type { VegetationTrace } from "./slidingVegetation";
 import { identityUpperSetupPose, isValidUpperSetupPose, type UpperSetupPose } from "./upperPose";
 import { createDefaultBiteCycleSettings, validateBiteCycleSettings, type BiteCycleMetrics, type BiteCycleSettings } from "./biteCycles";
@@ -11,6 +11,7 @@ import type { CrownSpacingCheck } from "./crownSpacing";
 import nonImbricatedPreset from "./presets/nonImbricated.json";
 import s128Preset from "./presets/s128.json";
 import y13S083Preset from "./presets/y13S083.json";
+import hinge65R40Preset from "./presets/hinge65R40.json";
 import { crownRotationForEdit, estimateCrownReference, measureCrownInclination, measureCrownAxialYaw, type CrownAngleEdit } from "./crownOrientation";
 import { CrownAngles } from "./CrownAngles";
 import { crownGizmoAxis, type CrownGizmoMode } from "./crownGizmo";
@@ -18,6 +19,9 @@ import { matchCrownRowAngles } from "./linkedCrownAngles";
 import { geometricRunComplete, nextGeometricWearRequest, type GeometricRunSettings, type JawMotion } from "./runControl";
 import { restoreRunSettings } from "./restoreRunSettings";
 import { crownBaseHeight, type SetupExportFormat, type SetupExportRequest, type SetupExportResponse } from "./setupExport";
+import { jawHingeOrigin, rearLowerReference } from "./hingeReference";
+import { hingePreviewPose } from "./hingePreview";
+import { HingeMotionControls } from "./HingeMotionControls";
 
 type Row = "upper" | "lower";
 type Rotation = [number, number, number];
@@ -26,6 +30,17 @@ const identityCrownRotations = (): [Rotation, Rotation] => [[0, 0, 0], [0, 0, 0]
 const usageNotice = "Experimental — not for research use. Simulated wear has not been validated.";
 
 type HistoryPoint = { closure: number; upper: number; lower: number; contact: number; contactUpper: number; contactLower: number; chippedUpper: number; chippedLower: number; vegetationPull: number; vegetationUpper: number; vegetationLower: number; vegetationSettings: VegetationSettings | null };
+function historyPoint(snapshot: WearSnapshot, cycle?: BiteCycleMetrics): HistoryPoint {
+  return {
+    closure: cycle?.completedCycles ?? snapshot.closure,
+    upper: snapshot.removedUpperVolume, lower: snapshot.removedLowerVolume,
+    contact: cycle?.contactArea ?? snapshot.contactArea,
+    contactUpper: snapshot.contactRemovedUpperVolume, contactLower: snapshot.contactRemovedLowerVolume,
+    chippedUpper: snapshot.chippedUpperVolume ?? 0, chippedLower: snapshot.chippedLowerVolume ?? 0,
+    vegetationPull: snapshot.vegetation.pullDistance, vegetationUpper: snapshot.vegetation.removedUpperVolume,
+    vegetationLower: snapshot.vegetation.removedLowerVolume, vegetationSettings: snapshot.vegetation.settings,
+  };
+}
 const format = (value: number | undefined, digits = 2) => value === undefined || !Number.isFinite(value) ? "—" : value.toLocaleString(undefined, { maximumFractionDigits: digits });
 const duration = (milliseconds: number) => milliseconds < 1000 ? `${format(milliseconds, 0)} ms` : `${format(milliseconds / 1000, 2)} s`;
 const download = (data: BlobPart, name: string, type: string) => {
@@ -42,6 +57,7 @@ export function WearApp() {
   const [setupExportHeights, setSetupExportHeights] = useState<[number, number]>([10, 10]);
   const [setupExportFormat, setSetupExportFormat] = useState<SetupExportFormat>("stl");
   const run = useRef(false);
+  const hingePausePending = useRef(false);
   const timer = useRef<number>();
   const manualPullPending = useRef(false);
   const initializeVegetationBand = useRef(true);
@@ -82,6 +98,7 @@ export function WearApp() {
   const [setupTarget, setSetupTarget] = useState<SetupTarget>("upper");
   const [hingeMode, setHingeMode] = useState<"translate" | "rotate" | null>(null);
   const [hingePreview, setHingePreview] = useState(0);
+  const [motionFraction, setMotionFraction] = useState<number | null>(null);
   const [showHinge, setShowHinge] = useState(true);
   const [hingePreset, setHingePreset] = useState<"negative" | "positive" | "custom">("negative");
   const rowAxis = info && info[0].max[2] - info[0].min[2] > info[0].max[0] - info[0].min[0] ? "Z" : "X";
@@ -121,7 +138,8 @@ export function WearApp() {
   const [computeSwitching, setComputeSwitching] = useState(false);
   const [timings, setTimings] = useState<WearTimings | null>(null);
   const [spacing, setSpacing] = useState(0.5);
-  const [contactSpread, setContactSpread] = useState(0);
+  const [linearContactSpread, setLinearContactSpread] = useState(0);
+  const [hingeContactSpread, setHingeContactSpread] = useState(0);
   const [chipThickness, setChipThickness] = useState(0);
   const [step, setStep] = useState(0.25);
   const [depth, setDepth] = useState(5);
@@ -132,6 +150,10 @@ export function WearApp() {
   const [startingGap, setStartingGap] = useState(0.1);
   const [dirty, setDirty] = useState(false);
   const [unit, setUnit] = useState("u");
+  const [hingeDistanceEntry, setHingeDistance] = useState<number | null>(null);
+  const hingeDistance = hingeDistanceEntry ?? (unit === "cm" ? 10 : 100);
+  const [hingeOffset, setHingeOffset] = useState(0);
+  const [hingeFrame, setHingeFrame] = useState<HingeFrame>();
   const [view, setView] = useState<WearView>("front");
   const [fitKey, setFitKey] = useState(0);
   const [showUpper, setShowUpper] = useState(true);
@@ -169,24 +191,40 @@ export function WearApp() {
   const closure = snapshot?.closure ?? 0;
   const isCycles = mode === "cycles";
   const fixedJaw = !isCycles && jawMotion === "fixed";
+  const hinged = !isCycles && jawMotion === "hinge";
+  const translationalGrid = !isCycles && !hinged;
+  const contactSpread = hinged ? hingeContactSpread : linearContactSpread;
+  const validHinge = !hinged || Number.isFinite(hingeDistance) && hingeDistance > 0 && Number.isFinite(hingeOffset);
+  const rearPoint = useMemo(() => hinged && info && isValidUpperSetupPose(lowerPose)
+    ? rearLowerReference(info[1], crownRows?.[1], lowerPose) : null, [hinged, info, crownRows, lowerPose]);
+  const hingeOrigin: Rotation | undefined = hinged && rearPoint && validHinge
+    ? jawHingeOrigin(rearPoint, { distance: hingeDistance, offset: hingeOffset }) : undefined;
   const cumulativePull = snapshot?.vegetation.pullDistance ?? 0;
   const noMaterial = !!snapshot && snapshot.remainingUpperVolume <= 0 && snapshot.remainingLowerVolume <= 0;
   const maxContactSpread = Number.isFinite(spacing) && spacing > 0 ? spacing * 16 / 3 : 0;
   const validContactSpread = isCycles || Number.isFinite(contactSpread) && contactSpread >= 0 && contactSpread <= maxContactSpread;
   const validStartingGap = isCycles || !autoSeat || Number.isFinite(startingGap) && startingGap >= 0;
-  const validChipping = isCycles || Number.isFinite(chipThickness) && chipThickness >= 0 && chipThickness <= spacing * 8 && !(chipThickness > 0 && vegetationEnabled);
+  const validChipping = !translationalGrid || Number.isFinite(chipThickness) && chipThickness >= 0 && chipThickness <= spacing * 8 && !(chipThickness > 0 && vegetationEnabled);
   const gaussianPrepared = !isCycles && (snapshot?.contactSpread ?? 0) > 0;
   let cycleSettingsError = "";
   try { validateBiteCycleSettings(cycleSettings); } catch (cause) { cycleSettingsError = cause instanceof Error ? cause.message : "Check bite-cycle settings."; }
   const completedCycles = cycle?.completedCycles ?? 0;
   const runSettings: GeometricRunSettings = { jawMotion, target, step, share: share / 100,
-    vegetation: vegetationEnabled && !isCycles ? vegetationSettings : undefined, pullTarget, pullStep: pullDistance };
+    vegetation: vegetationEnabled && translationalGrid ? vegetationSettings : undefined, pullTarget, pullStep: pullDistance };
   const complete = !!snapshot && !dirty && (isCycles ? completedCycles >= cycleTarget : geometricRunComplete(snapshot, runSettings));
   const validRun = isCycles ? !cycleSettingsError && Number.isInteger(cycleTarget) && cycleTarget > 0
     : fixedJaw ? vegetationEnabled && validVegetation && Number.isFinite(pullTarget) && pullTarget > 0
       && Number.isFinite(pullDistance) && pullDistance > 0 && chipThickness === 0
-    : Number.isFinite(target) && depth > 0 && Number.isFinite(step) && step > 0 && (!vegetationEnabled || validVegetation);
+    : validHinge && Number.isFinite(target) && depth > 0 && Number.isFinite(step) && step > 0 && (hinged || !vegetationEnabled || validVegetation);
   const locked = busy || setupExportBusy || running || workerFailed || computeSwitching;
+  const preparedStroke = !dirty && hingeFrame ? snapshot : null;
+  const previewPose = hinged && original && hingeOrigin && !locked && panel === "run"
+    ? hingePreviewPose(motionFraction ?? 0, { distance: hingeDistance, offset: hingeOffset }, stopMode, depth, preparedStroke) : null;
+  const canPreview = previewPose !== null;
+  const viewingMotion = canPreview && motionFraction !== null;
+  useEffect(() => {
+    if (!canPreview) setMotionFraction(null);
+  }, [canPreview]);
   const toothAxisReference = crownReferences?.[selectedRowIndex];
   const namedCrownRingAvailable = !!toothAxisReference && (crownGizmoMode === "free" || !!crownGizmoAxis(toothAxisReference,
     crownRotations[selectedRowIndex], selectedPose.rotation, selectedRow, crownGizmoMode));
@@ -197,13 +235,20 @@ export function WearApp() {
   const poseLocked = locked || !original || setupStarted;
   const cycleSettingsLocked = locked || completedCycles > 0;
   const validUpperPose = isValidUpperSetupPose(upperPose);
-  const validSetup = validUpperPose && isValidUpperSetupPose(lowerPose);
+  const validSetup = validUpperPose && isValidUpperSetupPose(lowerPose) && validHinge;
   if (validUpperPose) upperPreviewPose.current = upperPose;
   settings.current = { ...runSettings, mode, cycleTarget, cycleSettings };
 
   const post = (message: WearRequest) => worker.current?.postMessage(message);
   const clearTrace = () => { traceRequestId.current++; setVegetationTrace(null); setTraceLoading(false); setTraceError(""); post({ type: "trace-off" }); };
-  const pause = () => { run.current = false; setRunning(false); window.clearTimeout(timer.current); setStatus(busy ? "Pausing after the current increment…" : "Paused. Continue the run or inspect the current pose."); };
+  const pause = () => {
+    if (run.current && hinged) {
+      hingePausePending.current = busy;
+      post({ type: "pause-hinge" });
+    }
+    run.current = false; setRunning(false); window.clearTimeout(timer.current);
+    setStatus(busy ? "Pausing after the current increment…" : "Paused. Continue the run or inspect the current pose.");
+  };
 
   useEffect(() => {
     // A development hot refresh restarts workers: never keep a stale visible
@@ -226,12 +271,11 @@ export function WearApp() {
     worker.current = instance;
     // An explicit launch link starts a fresh, unworn setup in this tab only.
     const presetId = new URLSearchParams(window.location.search).get("preset")?.toLowerCase();
-    const launchPreset = presetId === "non-imbricated" ? nonImbricatedPreset
-      : presetId === "s128" ? s128Preset : presetId === "y13-s083" ? y13S083Preset : null;
+    const launchPreset = [nonImbricatedPreset, s128Preset, y13S083Preset, hinge65R40Preset].find(preset => preset.id === presetId);
     let presetPending = !!launchPreset;
     const fail = (message: string) => {
       pendingAngleLink.current = null;
-      run.current = false; manualPullPending.current = false; setRunning(false); setBusy(false); setComputeSwitching(false); setError(message); setStatus("Check the setup and try again.");
+      run.current = false; hingePausePending.current = false; manualPullPending.current = false; setRunning(false); setBusy(false); setComputeSwitching(false); setError(message); setStatus("Check the setup and try again.");
     };
     instance.onerror = event => {
       setWorkerFailed(true);
@@ -275,7 +319,7 @@ export function WearApp() {
         setCycleSettings(createDefaultBiteCycleSettings(message.info[0], message.suggestedSpacing));
         setHingePreset("negative");
         setSnapshot(null); setHistory([]); setWarnings([]); setGrid(null); setDirty(false); setTimings(null);
-        setSpacing(message.suggestedSpacing); setContactSpread(0); setStep(message.suggestedSpacing / 2);
+        setSpacing(message.suggestedSpacing); setLinearContactSpread(0); setHingeContactSpread(0); setStep(message.suggestedSpacing / 2);
         setVegetationThickness(message.suggestedSpacing * 10); setPullDistance(message.suggestedSpacing * 50); setPullTarget(message.suggestedSpacing * 500);
         setVegetationStreamThickness(message.suggestedSpacing * 2);
         setVegetationBendReach(message.suggestedSpacing * 5);
@@ -289,14 +333,24 @@ export function WearApp() {
           const lower = { translation: setup.lower.translation, rotation: setup.lower.rotationDegrees };
           if (!isValidUpperSetupPose(upper) || !isValidUpperSetupPose(lower)) { fail("Invalid saved crown setup."); return; }
           const rotations = setup.crowns.rotationsDegrees as [Rotation, Rotation];
+          const hinge = "hinge" in p && p.jawMotion === "hinge" ? p.hinge : undefined;
+          const gap = "startingGap" in p ? p.startingGap : null;
+          const link = "linkAngles" in setup.crowns && setup.crowns.linkAngles && setup.crowns.yawConvention === "upright-edge-aligned-v1";
+          pendingAngleLink.current = link;
+          setLinkCrownAngles(link);
           setUpperPose(upper); setLowerPose(lower); setUpperPoseMode(null); setLowerPoseMode(null);
           setCrownRotations(rotations); setCrownPitch(setup.crowns.pitch);
-          setMode("geometric"); setJawMotion("closing"); setSpacing(p.spacing); setContactSpread(p.contactSpread); setChipThickness(p.chipThickness);
-          setAutoOpen(p.autoOpen); setAutoSeat(false); setShare(p.upperWearShare * 100); setStep(p.increment);
+          setMode("geometric"); setJawMotion(hinge ? "hinge" : "closing"); setSpacing(p.spacing); setChipThickness(p.chipThickness);
+          if (hinge) {
+            setHingeDistance(hinge.distance); setHingeOffset(hinge.offset); setHingeContactSpread(p.contactSpread);
+          } else setLinearContactSpread(p.contactSpread);
+          setAutoOpen(p.autoOpen); setAutoSeat(gap !== null);
+          if (gap !== null) setStartingGap(gap);
+          setShare(p.upperWearShare * 100); setStep(p.increment);
           setStopMode(p.stopMode === "total" ? "total" : "contact"); setDepth(p.stopDistance); setVegetationEnabled(false);
           setBusy(true); setStatus(`Preparing ${launchPreset.name}: restoring crown poses, spacing, and wear settings.`);
           // The worker independently checks crown clearance before sampling.
-          instance.postMessage({ type: "prepare", spacing: p.spacing, autoOpen: p.autoOpen,
+          instance.postMessage({ type: "prepare", spacing: p.spacing, autoOpen: p.autoOpen, startingGap: gap, hinge,
             contactSpread: p.contactSpread, chipThickness: p.chipThickness, upperPose: upper, lowerPose: lower,
             crownRotations: rotations, crownPitch: setup.crowns.pitch, mode: "geometric" } satisfies WearRequest);
         }
@@ -304,6 +358,7 @@ export function WearApp() {
       }
       if (message.type === "frame") {
         setCycle(message.cycle ?? null);
+        setHingeFrame(message.hinge);
         setTimings(message.timings ?? null);
         setSurfaces([message.upper, message.lower]); setSnapshot(message.snapshot);
         setVegetationTrace(message.traceRequestId === traceRequestId.current ? message.trace ?? null : null);
@@ -320,23 +375,27 @@ export function WearApp() {
           setAutoOpen(message.preparation.autoOpen); setUpperPose(message.preparation.upperPose);
           setAutoSeat(message.preparation.startingGap != null);
           if (message.preparation.startingGap != null) setStartingGap(message.preparation.startingGap);
+          if (message.preparation.hinge) {
+            setJawMotion("hinge");
+            setHingeDistance(message.preparation.hinge.distance);
+            setHingeOffset(message.preparation.hinge.offset);
+          }
           setLowerPose(message.preparation.lowerPose ?? identityUpperSetupPose());
           setCrownRotations(message.preparation.crownRotations ?? identityCrownRotations());
           if (message.preparation.crownPitch) setCrownPitch(message.preparation.crownPitch);
         }
-        if (message.mode !== "cycles") {
-          setContactSpread(s.contactSpread ?? 0); setChipThickness(s.chipThickness ?? 0);
+        if (message.hinge) setHingeContactSpread(s.contactSpread ?? 0);
+        else if (message.mode !== "cycles") {
+          setLinearContactSpread(s.contactSpread ?? 0); setChipThickness(s.chipThickness ?? 0);
           if ((s.chipThickness ?? 0) > 0) { setVegetationEnabled(false); setJawMotion("closing"); }
         }
         if (initializeVegetationBand.current) { setVegetationCenterY(Number(s.recommendedVegetationCenterY.toPrecision(7))); initializeVegetationBand.current = false; }
+        const points = (message.intermediateSnapshots ?? []).map(snapshot => historyPoint(snapshot));
+        points.push(historyPoint(s, message.cycle));
         setHistory(previous => {
-          const point: HistoryPoint = { closure: message.mode === "cycles" ? message.cycle?.completedCycles ?? 0 : s.closure, upper: s.removedUpperVolume, lower: s.removedLowerVolume, contact: message.cycle?.contactArea ?? s.contactArea,
-            contactUpper: s.contactRemovedUpperVolume, contactLower: s.contactRemovedLowerVolume,
-            chippedUpper: s.chippedUpperVolume ?? 0, chippedLower: s.chippedLowerVolume ?? 0,
-            vegetationPull: s.vegetation.pullDistance, vegetationUpper: s.vegetation.removedUpperVolume, vegetationLower: s.vegetation.removedLowerVolume, vegetationSettings: s.vegetation.settings };
-          if (message.mode === "cycles" ? !message.cycle?.completedCycles : s.closure === 0 && s.vegetation.pullDistance === 0) return [point];
-          const last = previous.at(-1);
-          return [...(last?.closure === point.closure && last.vegetationPull === point.vegetationPull ? previous.slice(0, -1) : previous), point];
+          if (message.mode === "cycles" ? !message.cycle?.completedCycles : s.closure === 0 && s.vegetation.pullDistance === 0) return points;
+          const last = previous.at(-1), first = points[0];
+          return (last?.closure === first.closure && last.vegetationPull === first.vegetationPull ? previous.slice(0, -1) : previous).concat(points);
         });
         const config = settings.current;
         if (message.mode === "cycles") {
@@ -363,20 +422,22 @@ export function WearApp() {
           : manualPullPending.current ? `Vegetation pulled at fixed closure. ${format(s.vegetation.effectiveRecession, 3)} model units of cumulative nominal recession applied continuously at sliding contacts.`
           : s.materialExhausted ? `Stopped: all opposing material paths have been exhausted.${config.vegetation ? " Vegetation can still be pulled at this pose." : ""}`
           : finished ? "Preset stopping point reached. Worn surfaces are ready to export."
+          : hingePausePending.current ? "Paused. Continue the run or inspect the current pose."
           : s.closure === 0 ? "Wear grid ready. Start the run or advance one increment."
           : s.contactColumns === 0 ? (s.contactSpread ?? 0) > 0
             ? "No direct same-cell contact at this pose. Gaussian neighboring-cell wear remains active during closure."
             : "No tooth-to-tooth contact at the current pose. Continue closure or inspect vegetation wear."
           : run.current ? "Mutual wear is advancing at the contacting surfaces." : "Current pose is in contact. Continue the run or export the worn surfaces.");
         manualPullPending.current = false;
+        hingePausePending.current = false;
         if (run.current && !finished) {
           timer.current = window.setTimeout(() => {
             if (!run.current) return;
-            const request = nextGeometricWearRequest(s, settings.current);
+            const request = nextGeometricWearRequest(s, settings.current, true);
             if (!request) { run.current = false; setRunning(false); return; }
             setBusy(true);
             instance.postMessage(request);
-          }, 45);
+          }, message.hinge ? 0 : 45);
         } else { run.current = false; setRunning(false); }
       }
     };
@@ -400,7 +461,7 @@ export function WearApp() {
   }, [sourceCrownRows, crownCheckKey, validCrownPitch, workerFailed]);
 
   const preparedForTrace = !!snapshot && !dirty;
-  const wantsTrace = !isCycles && vegetationEnabled && (showVegetationPaths || showSlidingContacts);
+  const wantsTrace = translationalGrid && vegetationEnabled && (showVegetationPaths || showSlidingContacts);
   useEffect(() => {
     const requestId = ++traceRequestId.current;
     // Drop remembered previews immediately: an older setting must never appear
@@ -440,7 +501,13 @@ export function WearApp() {
     setSnapshot(null); setSurfaces(null); setHistory([]); setTimings(null);
     setCycle(null); setHingePreview(0); stopSetupTools();
     pendingAngleLink.current = reset ? preparedAngleLink.current : linkCrownAngles;
-    post(reset ? { type: "reset" } : { type: "prepare", spacing, autoOpen, startingGap: !isCycles && autoSeat ? startingGap : null, contactSpread: isCycles ? 0 : contactSpread, chipThickness: isCycles || forFixedJaw ? 0 : chipThickness, upperPose, lowerPose, crownRotations, crownPitch, mode });
+    if (!reset && hinged) setHingeDistance(hingeDistance);
+    post(reset ? { type: "reset" } : {
+      type: "prepare", spacing, autoOpen, startingGap: !isCycles && autoSeat ? startingGap : null,
+      contactSpread: isCycles ? 0 : contactSpread, chipThickness: translationalGrid && !forFixedJaw ? chipThickness : 0,
+      hinge: hinged && !forFixedJaw ? { distance: hingeDistance, offset: hingeOffset } : undefined,
+      upperPose, lowerPose, crownRotations, crownPitch, mode
+    });
   };
   const invalidateSetup = (message: string) => {
     clearTrace();
@@ -541,8 +608,14 @@ export function WearApp() {
       if (restored) {
         setMode(restored.mode); setSpacing(restored.spacing); setUnit(restored.unit); setAutoOpen(restored.autoOpen);
         setAutoSeat(restored.startingGap != null); if (restored.startingGap != null) setStartingGap(restored.startingGap);
-        setContactSpread(restored.contactSpread); setChipThickness(restored.chipThickness); setShare(restored.upperWearShare * 100);
+        if (restored.jawMotion === "hinge") setHingeContactSpread(restored.contactSpread);
+        else setLinearContactSpread(restored.contactSpread);
+        setChipThickness(restored.chipThickness); setShare(restored.upperWearShare * 100);
         setStep(restored.increment); setStopMode(restored.stopMode); setDepth(restored.stopDistance); setJawMotion(restored.jawMotion);
+        if (restored.hinge) {
+          setHingeDistance(restored.hinge.distance);
+          setHingeOffset(restored.hinge.offset);
+        }
         setPullTarget(restored.targetPullDistance); setPullDistance(restored.pullIncrement);
         setCycleTarget(restored.targetCycles); setCycleSettings(restored.cycleSettings);
         if (restored.mode === "cycles") setHingePreset("custom");
@@ -581,9 +654,9 @@ export function WearApp() {
   const advance = (continuous: boolean) => {
     if (!snapshot || !validRun || dirty || complete || locked) return;
     const request = isCycles ? { type: "cycles" as const, count: 1, settings: cycleSettings }
-      : nextGeometricWearRequest(snapshot, settings.current);
+      : nextGeometricWearRequest(snapshot, settings.current, continuous);
     if (!request) return;
-    setError(""); run.current = continuous; setRunning(continuous); setBusy(true);
+    setError(""); hingePausePending.current = false; run.current = continuous; setRunning(continuous); setBusy(true);
     setHingePreview(0); stopSetupTools();
     post(request);
   };
@@ -592,7 +665,7 @@ export function WearApp() {
     post({ type: "advance", target: Math.min(target, first), share: share / 100, vegetation: settings.current.vegetation });
   };
   const pullVegetation = () => {
-    if (!snapshot || dirty || locked || isCycles || !vegetationEnabled || !validVegetation || !Number.isFinite(pullDistance) || pullDistance <= 0) return;
+    if (!snapshot || dirty || locked || !translationalGrid || !vegetationEnabled || !validVegetation || !Number.isFinite(pullDistance) || pullDistance <= 0) return;
     manualPullPending.current = true;
     setBusy(true); setError(""); setStatus("Pulling abrasive vegetation through the current pose…");
     post({ type: "vegetation", distance: pullDistance, settings: vegetationSettings });
@@ -614,6 +687,11 @@ export function WearApp() {
   const changeJawMotion = (next: JawMotion) => {
     if (locked || isCycles || next === jawMotion || next === "fixed" && (chipThickness > 0 || (snapshot?.chipThickness ?? 0) > 0)) return;
     setJawMotion(next); setError("");
+    const changingGrid = next === "hinge" || hinged;
+    if (changingGrid) {
+      invalidateSetup("Prepare the grid for the new closure path. The run starts from the unworn setup.");
+      setFitKey(key => key + 1);
+    }
     if (next === "fixed") {
       setVegetationEnabled(true);
       // A completed closure run may already have pulled more than the default
@@ -622,7 +700,7 @@ export function WearApp() {
         setPullTarget(cumulativePull + (Number.isFinite(pullDistance) && pullDistance > 0 ? pullDistance * 10 : 250));
       }
     }
-    setStatus(next === "fixed" ? "Jaw held at the current pose. Set the total vegetation pull distance, then run."
+    if (!changingGrid) setStatus(next === "fixed" ? "Jaw held at the current pose. Set the total vegetation pull distance, then run."
       : "Closure wear selected. Continue closing from the current pose.");
   };
   function showPanel(next: "run" | "setup" | "display") {
@@ -680,11 +758,14 @@ export function WearApp() {
 
   const exportReport = () => {
     setHingePreview(0);
-    download(JSON.stringify({ application: "Toothwear Studio", version: 12, usageNotice, mode, chippingModel: "contact-seeded-axis-width-cap-trimming-v1", vegetationModel: "continuous-finite-bundle-sliding-v3", model: isCycles
+    download(JSON.stringify({ application: "Toothwear Studio", version: 13, usageNotice, mode, chippingModel: "contact-seeded-axis-width-cap-trimming-v1", vegetationModel: "continuous-finite-bundle-sliding-v3", model: isCycles
       ? "Repeated hinge opening and closing about a common closed reference pose, with compliant distributed contact pressure and Archard wear depth = coefficient × pressure × sliding distance. Uncalibrated mechanical approximation; no plant coupling or biological timescale."
+      : hinged ? `Geometric mutual wear along concentric closing arcs about the transverse jaw joint. ${gaussianPrepared ? "Gaussian weights spread wear to neighboring arcs within three sigma in radius and transverse distance when opposing material overlaps in angle. Direct overlap on each arc is also resolved." : "Wear occurs at direct contact along each arc."} The stopping reference and contact area use direct same-arc contact.`
       : `Geometric mutual contact wear. Contact spread sigma ${(snapshot?.contactSpread ?? 0) > 0 ? "enables normalized Gaussian-weighted neighboring grid-cell contact with a vertical-contact check; direct local overlap is still resolved" : "is zero, preserving exact same-cell contact"}. Contact spread is a geometric approximation, not contact pressure. Continuous fractional vegetation recession follows complete straight or bounded flexible sliding routes. Stream thickness is plant-bundle diameter; bundles can slide against multiple teeth and both rows at once. Total volume loss is geometric; the contact/vegetation split is estimated within each integration interval. No calibrated branch mechanics, forces, or biological wear rates.`,
       exportedAt: new Date().toISOString(), units: unit === "u" ? "native model units (unspecified)" : unit,
-      sources: info, grid, movement: isCycles ? "Both row setup poses and any local crown tilts are applied before sampling. A single common closed pose is established for the toothrow, then the upper rotates about the configured hinge. The lower stays fixed during simulation. Exported PLYs use the closed reference assembly pose; the opening preview is display-only." : fixedJaw ? "Vegetation-only run: both toothrows remain at the current assembly pose. Vegetation slides and abrades exposed surfaces without advancing closure. Any earlier closure/contact wear remains in the history. Exported PLYs include setup poses, initial opening, and the held closure." : "Both row setup poses and any local crown tilts are applied before sampling. During closure the upper translates along world -Y; lower stays fixed. Exported PLYs include setup poses, initial opening, and final closure.",
+      sources: info, grid, movement: hinged
+        ? "The lower rotates about a world Z axis behind the posterior lower tooth. The upper stays fixed. Closure and the initial opening are signed arc distances at the rear reference radius. Exported worn meshes include the final pose."
+        : isCycles ? "Both row setup poses and any local crown tilts are applied before sampling. A single common closed pose is established for the toothrow, then the upper rotates about the configured hinge. The lower stays fixed during simulation. Exported PLYs use the closed reference assembly pose; the opening preview is display-only." : fixedJaw ? "Vegetation-only run: both toothrows remain at the current assembly pose. Vegetation slides and abrades exposed surfaces without advancing closure. Any earlier closure/contact wear remains in the history. Exported PLYs include setup poses, initial opening, and the held closure." : "Both row setup poses and any local crown tilts are applied before sampling. During closure the upper translates along world -Y; lower stays fixed. Exported PLYs include setup poses, initial opening, and final closure.",
       setup: { upper: { translation: upperPose.translation, rotationDegrees: upperPose.rotation, pivot: upperPivot,
         rotationOrder: "world X, then Y, then Z about the source bounding-box center; translation applied afterward" },
         lower: { translation: lowerPose.translation, rotationDegrees: lowerPose.rotation, pivot: lowerPivot, rotationOrder: "world X, then Y, then Z about the source bounding-box center; translation applied afterward" },
@@ -692,25 +773,41 @@ export function WearApp() {
           rotationOrder: "row-local X, then Y, then Z about each crown center; the same rotation applies to each of the six crowns before the whole-row pose; bases follow only the whole-row pose",
           orientationReadout: { method: "Unworn source section-area centers at 20% and 80% crown height. Pitch = along-row projection, roll = across-row projection, 90 degrees perpendicular to fixed world XZ occlusal plane. Row directions follow the projected row X axis. axialYaw = source-axis swing-twist angle calibrated to edge alignment with the projected jawline when pitch and roll are both 90 degrees. Positive spin is about -L for uppers and +L for lowers, the same spatial direction when upright. Crown tilts preserve this calibrated twist; whole-row tilts update its reference. edgeYaw = separate current top-view cutting-edge heading from a middle-section width chord, distinct from axial yaw and multi-section matrix scoring. All are independent of closure and wear.", sourceReferences: crownReferences, anglesDegrees: crownInclinations } } : null },
       settings: isCycles ? { spacing, autoOpen, targetCycles: cycleTarget, ...cycleSettings, loadSchedule: "Opening is unloaded; force smoothly rises during closure to the configured peak at the shared closed pose.", pressureUnits: `N/${unit}²`, stiffnessUnits: `N/${unit}³`, coefficientUnits: `${unit}²/N` }
-        : { spacing, autoOpen, startingGap: autoSeat ? startingGap : null, jawMotion, targetPullDistance: pullTarget, pullIncrement: pullDistance, heldClosure: fixedJaw ? closure : null, contactSpread: snapshot?.contactSpread ?? 0, chipThickness: snapshot?.chipThickness ?? 0, upperWearShare: share / 100, increment: step, stopMode, stopDistance: depth, targetClosure: target, vegetation: snapshot?.vegetation.settings ?? (vegetationEnabled ? vegetationSettings : null) },
+        : { spacing, autoOpen, startingGap: autoSeat ? startingGap : null, jawMotion,
+          hinge: hinged ? { distance: hingeDistance, offset: hingeOffset, ...hingeFrame } : undefined,
+          targetPullDistance: pullTarget, pullIncrement: pullDistance, heldClosure: fixedJaw ? closure : null, contactSpread: snapshot?.contactSpread ?? 0, chipThickness: snapshot?.chipThickness ?? 0, upperWearShare: share / 100, increment: step, stopMode, stopDistance: depth, targetClosure: target, vegetation: hinged ? null : snapshot?.vegetation.settings ?? (vegetationEnabled ? vegetationSettings : null) },
       compute: { ...compute, latestFrameTimings: timings }, snapshot, cycle, warnings, history }, null, 2), "toothwear-run.json", "application/json");
   };
   const progressTarget = isCycles ? cycleTarget : fixedJaw ? pullTarget : target;
   const progressValue = isCycles ? completedCycles : fixedJaw ? cumulativePull : closure;
   const percent = snapshot && Number.isFinite(progressTarget) && progressTarget > 0 ? Math.min(100, progressValue / progressTarget * 100) : 0;
   const canAdvance = !!snapshot && !dirty && !complete && validRun && !locked;
-  const canPull = !!snapshot && !dirty && !locked && !isCycles && vegetationEnabled && validVegetation && Number.isFinite(pullDistance) && pullDistance > 0
+  const spreadControl = <>
+    <NumberField label="Gaussian contact spread σ" value={contactSpread} min={0} max={maxContactSpread} step="any" suffix={unit}
+      disabled={locked} onChange={value => {
+        if (hinged) setHingeContactSpread(value);
+        else setLinearContactSpread(value);
+        setDirty(true); setStatus("Prepare the wear grid to apply the contact spread. This starts from unworn geometry.");
+      }} />
+    <p className="wear-note">{hinged
+      ? "At 0, wear comes from direct contact on each closing arc. Positive σ also weights contact on neighboring arcs within 3σ in the radial and transverse directions."
+      : "At 0, wear comes from direct contact in each cell. Positive σ also weights neighboring cells within 3σ in the X–Z plane."} Try one grid pitch ({format(spacing, 3)} {unit}) for a small footprint. Rebuild the grid after changing σ.</p>
+    {!validContactSpread && <p className="wear-warning">Enter a finite spread from 0 to {format(maxContactSpread, 4)} {unit}.</p>}
+  </>;
+  const canPull = !!snapshot && !dirty && !locked && translationalGrid && vegetationEnabled && validVegetation && Number.isFinite(pullDistance) && pullDistance > 0
     && !!surfaces?.some(surface => surface.positions.length > 0);
   const gpuStages = isCycles ? [...(compute.cycleBackend === "gpu" ? ["contact pressure & sliding"] : []), ...(compute.materialBackend === "gpu" ? ["material removal"] : []), ...(compute.meshBackend === "gpu" ? ["surface generation"] : [])]
+    : hinged ? (compute.meshBackend === "gpu" ? ["surface generation"] : [])
     : ["routing", ...(compute.contactBackend === "gpu" ? ["sliding contacts"] : []), ...(compute.materialBackend === "gpu" ? ["vegetation removal"] : []), ...(compute.meshBackend === "gpu" ? ["surface generation"] : [])];
   const cpuStages = isCycles ? ["cycle orchestration, surface preparation & bookkeeping", ...(compute.cycleBackend === "gpu" ? [] : ["contact pressure & sliding"]), ...(compute.materialBackend === "gpu" ? [] : ["material removal"]), ...(compute.meshBackend === "gpu" ? [] : ["surface generation"])]
+    : hinged ? ["arc sampling, contact wear & curved mesh output", ...(compute.meshBackend === "gpu" ? [] : ["surface generation"])]
     : [fixedJaw ? "run bookkeeping" : (snapshot?.contactSpread ?? 0) > 0 ? "geometric tooth contact" : "exact tooth contact", ...(compute.contactBackend === "gpu" ? [] : ["sliding contacts"]), ...(compute.materialBackend === "gpu" ? [] : ["vegetation removal"]), ...(compute.meshBackend === "gpu" ? [] : ["surface generation"])];
 
   return (
     <div className="wear-app">
       <header className="wear-header">
         <div className="wear-brand"><span className="wear-brand-mark"><Layers3 size={23} /></span><div><h1>Toothwear <span>Studio</span></h1><p>Progressive occlusion & mutual wear</p></div></div>
-        <div className="wear-header-right"><span className="wear-method">{isCycles ? "CYCLIC CONTACT WEAR" : fixedJaw ? "FIXED-JAW VEGETATION" : "GEOMETRIC WEAR"}</span></div>
+        <div className="wear-header-right"><span className="wear-method">{isCycles ? "CYCLIC CONTACT WEAR" : hinged ? "HINGED CONTACT WEAR" : fixedJaw ? "FIXED-JAW VEGETATION" : "GEOMETRIC WEAR"}</span></div>
       </header>
       <aside className="wear-experimental-notice" role="note" aria-label="Experimental use warning"><strong>Experimental — not for research use.</strong><span>Simulated wear has not been validated.</span></aside>
       <main className="wear-workspace">
@@ -725,19 +822,23 @@ export function WearApp() {
             crownEdit={crownEditing && crownRows && eachCrownTarget ? { row: selectedRow, index: selectedCrowns[selectedRowIndex], rotation: crownRotations[selectedRowIndex], mode: toothAxisReference ? crownGizmoMode : "free", reference: toothAxisReference ?? undefined } : undefined}
             toothAxes={showToothAxes && toothAxisReference ? { row: selectedRow, index: selectedCrowns[selectedRowIndex], reference: toothAxisReference } : undefined}
             onCrownSelect={selectCrown} onCrownRotationChange={changeCrownRotation} onCrownRotationError={setError}
-            hinge={isCycles ? { origin: cycleSettings.hingeOrigin, axis: cycleSettings.hingeAxis, visible: showHinge } : undefined}
+            hinge={isCycles ? { origin: cycleSettings.hingeOrigin, axis: cycleSettings.hingeAxis, visible: showHinge }
+              : hingeOrigin && rearPoint ? { origin: hingeOrigin, axis: [0, 0, 1], visible: showHinge, rearPoint } : undefined}
             hingeMode={hingeMode} hingeEditable={isCycles && !poseLocked}
             onHingeChange={(origin, axis) => { if (!poseLocked) { setCycleSettings(current => ({ ...current, hingeOrigin: origin, hingeAxis: axis })); setHingePreset("custom"); } }}
             hingePreviewAngle={isCycles ? hingePreview * (Number.isFinite(cycleSettings.openingAngle) ? cycleSettings.openingAngle : 0) : 0}
-            upperOffsetY={-closure} originalUpperOffsetY={(snapshot?.initialOpening ?? 0) - closure}
+            upperOffsetY={hinged ? 0 : -closure} originalUpperOffsetY={hinged ? 0 : (snapshot?.initialOpening ?? 0) - closure}
+            lowerHingeAngle={hinged && surfaces ? hingeFrame?.angleDegrees : undefined}
+            hingeMotionPreviewAngle={viewingMotion ? previewPose.angleDegrees : undefined}
             showUpper={showUpper} showLower={showLower} showOriginal={showOriginal && !!surfaces} view={view} fitKey={fitKey}
             shading={shading} lightAngle={lightAngle} cavityStrength={cavityStrength}
-            vegetationTrace={!isCycles && vegetationEnabled && !dirty ? vegetationTrace : null} showVegetationPaths={showVegetationPaths} showSlidingContacts={showSlidingContacts} vegetationXray={vegetationXray}
+            vegetationTrace={translationalGrid && vegetationEnabled && !dirty ? vegetationTrace : null} showVegetationPaths={showVegetationPaths} showSlidingContacts={showSlidingContacts} vegetationXray={vegetationXray}
             vegetationStreamThickness={vegetationStreamThickness}
-            vegetationBand={!isCycles && vegetationEnabled && validVegetation ? { direction: vegetationDirection, centerY: vegetationCenterY, thickness: vegetationThickness,
+            vegetationBand={translationalGrid && vegetationEnabled && validVegetation ? { direction: vegetationDirection, centerY: vegetationCenterY, thickness: vegetationThickness,
               bendReach: vegetationPathMode === "flexible" ? vegetationBendReach : 0, visible: showVegetation } : undefined} />
           <div className="wear-stage-top"><div className="wear-view-tabs">{(["front", "perspective", "side", "top"] as WearView[]).map(v => <button key={v} className={view === v ? "selected" : ""} onClick={() => setView(v)}>{v === "perspective" ? "3D" : v}</button>)}</div><button className="wear-stage-button" onClick={() => setFitKey(k => k + 1)} title="Fit toothrows to view"><Focus size={16} /> Fit view</button></div>
-          {original && !setupStarted && <div className="wear-transform-toolbar" role="group" aria-label="Toothrow and hinge setup tools">
+          {viewingMotion && <div className="wear-motion-caption">Motion preview · unworn teeth</div>}
+          {original && !setupStarted && !viewingMotion && <div className="wear-transform-toolbar" role="group" aria-label="Toothrow and hinge setup tools">
             <select aria-label="Setup gizmo target" value={setupTarget} disabled={poseLocked} onChange={event => { const next = event.target.value as SetupTarget; editSetup(next.endsWith("-crown") ? "rotate" : "translate", next); }}>
               <option value="upper">Whole upper row</option><option value="lower">Whole lower row</option>
               {crownRows && <><option value="upper-crown">Each upper crown</option><option value="lower-crown">Each lower crown</option></>}
@@ -754,8 +855,8 @@ export function WearApp() {
             <button aria-label={setupTarget === "hinge" ? "Rotate jaw hinge" : eachCrownTarget ? `Rotate each ${selectedRow} crown` : `Rotate ${selectedRow} teeth`} aria-pressed={activeSetupMode === "rotate"} className={activeSetupMode === "rotate" ? "selected" : ""} disabled={poseLocked} onClick={() => editSetup("rotate")}><Rotate3d size={14} />{eachCrownTarget ? "Rotate each" : "Rotate"}</button>
             <button aria-label="Finish positioning" disabled={poseLocked || activeSetupMode === null} onClick={stopSetupTools}><Check size={14} /> Done</button>
           </div>}
-          {crownRows && !setupStarted && !showToothAxes && <div className="wear-crown-hint">{eachCrownTarget ? "Choose Pitch, Roll, or Yaw, then drag its ring. Click a crown to move the handle." : "Whole row moves the crowns and base together. Choose Each crown to change tooth tilt."}</div>}
-          {showToothAxes && <div className="wear-tooth-axis-key" role="note" aria-label="Tooth axis marker legend">
+          {crownRows && !setupStarted && !showToothAxes && !viewingMotion && <div className="wear-crown-hint">{eachCrownTarget ? "Choose Pitch, Roll, or Yaw, then drag its ring. Click a crown to move the handle." : "Whole row moves the crowns and base together. Choose Each crown to change tooth tilt."}</div>}
+          {showToothAxes && !viewingMotion && <div className="wear-tooth-axis-key" role="note" aria-label="Tooth axis marker legend">
             <strong>{selectedRow === "upper" ? "Upper" : "Lower"} tooth {selectedCrowns[selectedRowIndex] + 1} · tooth-local directions</strong>
             {eachCrownTarget && <span>{!namedCrownRingAvailable ? "Ring unavailable at this pose · choose another angle or Free X/Y/Z" : crownGizmoMode === "free" ? "Free X/Y/Z rings · all angle readings may change" : `${crownGizmoMode[0].toUpperCase()}${crownGizmoMode.slice(1)} ring · same motion as its slider`}</span>}
             <span><b className="axis-x">X</b> <b className="axis-y">Y</b> <b className="axis-z">Z</b> source axes · <b className="axis-long">L</b> long axis / yaw · <b className="axis-edge">E</b> edge estimate</span>
@@ -767,8 +868,8 @@ export function WearApp() {
             </details>
           </div>}
           {isCycles && original && <div className="wear-cycle-preview"><label><span>Opening preview <strong>{format(hingePreview * cycleSettings.openingAngle, 1)}°</strong></span><input aria-label="Jaw opening preview" type="range" min={0} max={1} step={0.01} value={hingePreview} disabled={locked || !Number.isFinite(cycleSettings.openingAngle)} onChange={event => { setHingePreview(Number(event.target.value)); stopSetupTools(); }} /></label><span>{hingePreview > 0 ? "Preview only · run and export return to closed pose" : "Closed reference pose · all teeth share this endpoint"}</span></div>}
-          {!original && <div className="wear-empty"><div className="wear-empty-icon"><Layers3 size={42} strokeWidth={1} /></div><span className="wear-eyebrow">FROM UNWORN TO OCCLUDED</span><h2>Let the contact<br />shape the teeth.</h2><p>Bring your aligned toothrows together along Y.<br />Wear develops wherever the two surfaces meet.</p><button className="wear-primary" disabled={locked} onClick={loadCrowns}><Layers3 size={16} /> Build 6 × 6 crown rows <ChevronRight size={16} /></button><button className="wear-text-button" disabled={locked} onClick={() => load(true)}><Upload size={14} /> Load example toothrows</button><small>Two example PLY files · 96 MB download</small></div>}
-          {original && <div className="wear-legend"><span><i className="upper" />Upper · {isCycles ? "hinged" : fixedJaw ? "fixed" : "moving −Y"}</span><span><i className="lower" />Lower · fixed</span><span><i className="worn" />{(snapshot?.chipThickness ?? 0) > 0 ? "Contact wear + chips" : "Contact wear"}</span>{isCycles && showHinge && <span><i className="hinge" />Hinge axis</span>}{!isCycles && vegetationEnabled && <><span><i className="vegetation" />Vegetation wear</span>{showVegetationPaths && <span><i className="vegetation-path" />Computed paths</span>}{showSlidingContacts && <span><i className="sliding-contact" />Sliding now</span>}</>}</div>}
+          {!original && <div className="wear-empty"><div className="wear-empty-icon"><Layers3 size={42} strokeWidth={1} /></div><span className="wear-eyebrow">FROM UNWORN TO OCCLUDED</span><h2>Let the contact<br />shape the teeth.</h2><p>Choose how your aligned toothrows close.<br />Wear develops wherever the two surfaces meet.</p><button className="wear-primary" disabled={locked} onClick={loadCrowns}><Layers3 size={16} /> Build 6 × 6 crown rows <ChevronRight size={16} /></button><button className="wear-text-button" disabled={locked} onClick={() => load(true)}><Upload size={14} /> Load example toothrows</button><small>Two example PLY files · 96 MB download</small></div>}
+          {original && <div className="wear-legend"><span><i className="upper" />Upper · {isCycles ? "hinged" : fixedJaw || hinged ? "fixed" : "moving −Y"}</span><span><i className="lower" />Lower · {hinged ? "hinged" : "fixed"}</span><span><i className="worn" />{(snapshot?.chipThickness ?? 0) > 0 ? "Contact wear + chips" : "Contact wear"}</span>{(isCycles || hinged) && showHinge && <span><i className="hinge" />Hinge axis</span>}{translationalGrid && vegetationEnabled && <><span><i className="vegetation" />Vegetation wear</span>{showVegetationPaths && <span><i className="vegetation-path" />Computed paths</span>}{showSlidingContacts && <span><i className="sliding-contact" />Sliding now</span>}</>}</div>}
           <div className="wear-stage-bottom"><span>Y ↑ <b>·</b> Drag to orbit <b>·</b> Scroll to zoom <b>·</b> Right drag to pan</span><span>{grid ? `${grid.nx} × ${grid.nz} columns · ${format(grid.spacing)} ${unit} pitch` : original ? crownRows ? "6 upper + 6 lower · linked crown rotations" : "Row setup preview" : "Source coordinates preserved"}</span></div>
         </section>
 
@@ -827,24 +928,22 @@ export function WearApp() {
               <p className="wear-note">Checks include the complete crowns, excluding the shared support base. Automatic spacing uses a conservative clearance margin; it may leave a little extra space. Rechecked after each tooth tilt or spacing change.</p>
             </div>}
             {setupStarted && <p className="wear-warning wear-pose-warning">Reset to unworn geometry to adjust the setup pose{isCycles ? " or hinge" : ""}.</p>}
-            {!validSetup && <p className="wear-warning wear-pose-warning">Use finite pose values and translations within the supported coordinate range.</p>}
+            {!validSetup && <p className="wear-warning wear-pose-warning">Check the row poses and jaw motion settings before preparing.</p>}
             <div className="wear-field-pair"><NumberField label="Column pitch" value={spacing} min={0.001} step="any" suffix={unit} disabled={locked} onChange={v => { setSpacing(v); setDirty(true); }} /><label className="wear-field"><span>Unit label</span><select value={unit} disabled={locked} onChange={e => setUnit(e.target.value)}><option value="u">Native units</option><option value="mm">Millimetres</option><option value="cm">Centimetres</option></select></label></div>
-            <p className="wear-note">Smaller pitch retains finer detail. Y surfaces stay continuous. Unit labels do not rescale your files.</p>
-            {!isCycles && <>
-              <NumberField label="Contact spread σ" value={contactSpread} min={0} max={maxContactSpread} step="any" suffix={unit} disabled={locked} onChange={value => { setContactSpread(value); setDirty(true); setStatus("Prepare the wear grid to apply the contact spread. This starts from unworn geometry."); }} />
-              <p className="wear-note">0 keeps exact cell contact. σ sets the footprint in model units, reaching 3σ sideways. Try {format(spacing, 3)}–{format(2 * spacing, 3)} {unit} for broader contact. Direct overlap is still resolved. Wider footprints cost more; radius is limited to 16 grid cells. Prepare again after changing it.</p>
-              {!validContactSpread && <p className="wear-warning">Enter a finite spread from 0 to {format(maxContactSpread, 4)} {unit}.</p>}
+            <p className="wear-note">{hinged ? "Pitch sets the radial and transverse sampling distances. Contact positions are continuous along each arc." : "Smaller pitch retains finer detail. Y surfaces stay continuous."} Unit labels do not rescale your files.</p>
+            {!isCycles && spreadControl}
+            {translationalGrid && <>
               <NumberField label="Thin-wall chipping" value={chipThickness} min={0} max={spacing * 8} step="any" suffix={unit} disabled={locked || vegetationEnabled} onChange={value => { setChipThickness(value); setDirty(true); }} />
               <p className="wear-note">0 disables chipping. Otherwise, narrow caps below this width can break back to nearby contact-wear depth. Use more than one grid pitch to resolve it. A geometric approximation, not a fracture model; vegetation must be off.</p>
               {!validChipping && <p className="wear-warning">Use a thickness from 0 to eight pitches with vegetation off.</p>}
               {(snapshot?.chipThickness ?? 0) > 0 && <p className="wear-note">Chipped volume: upper {format(snapshot?.chippedUpperVolume ?? 0)} · lower {format(snapshot?.chippedLowerVolume ?? 0)} {unit}³. Included in total removal; separate from contact wear.</p>}
             </>}
-            {!isCycles && <><label className="wear-check"><input type="checkbox" checked={autoSeat} disabled={locked} onChange={e => { setAutoSeat(e.target.checked); setDirty(true); }} /> Start near first contact</label>
-              {autoSeat && <><NumberField label="Starting gap along Y" value={startingGap} min={0} step="any" suffix={unit} disabled={locked} onChange={value => { setStartingGap(value); setDirty(true); }} /><p className="wear-note">On preparation, move the entire upper row along Y until the first sampled contact is this far away. No material is removed. Total closure starts from this seated pose.</p>{!validStartingGap && <p className="wear-warning">Use a finite, nonnegative starting gap.</p>}</>}
+            {!isCycles && <><label className="wear-check"><input type="checkbox" checked={autoSeat} disabled={locked} onChange={e => { setAutoSeat(e.target.checked); setDirty(true); }} /> Start near first {contactSpread > 0 ? "direct contact" : "contact"}</label>
+              {autoSeat && <><NumberField label={hinged ? "Rear-tooth travel to first direct contact" : "Starting gap along Y"} value={startingGap} min={0} step="any" suffix={unit} disabled={locked} onChange={value => { setStartingGap(value); setDirty(true); }} /><p className="wear-note">{hinged ? "Rotate the lower row to leave this much rear-tooth arc travel before the first direct contact. Closure is measured from that pose." : "Move the upper row along Y to leave this gap before first contact. Closure is measured from that pose."}</p>{!validStartingGap && <p className="wear-warning">Use a finite, nonnegative starting gap.</p>}</>}
             </>}
-            {(isCycles || !autoSeat) && <label className="wear-check"><input type="checkbox" checked={autoOpen} disabled={locked} onChange={e => { setAutoOpen(e.target.checked); setDirty(true); }} /> Automatically clear initial overlap along Y</label>}
+            {(isCycles || !autoSeat) && <label className="wear-check"><input type="checkbox" checked={autoOpen} disabled={locked} onChange={e => { setAutoOpen(e.target.checked); setDirty(true); }} /> {hinged ? "Rotate lower jaw open to clear initial overlap" : "Automatically clear initial overlap along Y"}</label>}
             <button className="wear-secondary full" disabled={!original || locked || !validSetup || !validCrownSpacing || !validContactSpread || !validStartingGap || !validChipping || !Number.isFinite(spacing) || spacing <= 0} onClick={() => prepare()}><Layers3 size={15} />{surfaces && !dirty ? "Rebuild wear grid" : "Prepare wear grid"}</button>
-            {snapshot && <div className="wear-prepared"><Check size={13} /><span>{isCycles ? "Closed reference offset" : gaussianPrepared ? "Initial direct contact at" : "Initial first contact at"} <strong>{format(isCycles ? closure : first, 3)} {unit}</strong>{isCycles ? " along −Y" : " closure"}{snapshot.initialOpening > 0 ? ` · moved upper ${format(snapshot.initialOpening, 3)} ${unit} along +Y` : snapshot.initialOpening < 0 ? ` · seated upper ${format(-snapshot.initialOpening, 3)} ${unit} along −Y` : ""}</span></div>}
+            {snapshot && <div className="wear-prepared"><Check size={13} /><span>{isCycles ? "Closed reference offset" : gaussianPrepared ? "Initial direct contact at" : "Initial first contact at"} <strong>{format(isCycles ? closure : first, 3)} {unit}</strong>{isCycles ? " along −Y" : " closure"}{hinged ? ` · lower at ${format(hingeFrame?.angleDegrees, 2)}° from setup` : snapshot.initialOpening > 0 ? ` · moved upper ${format(snapshot.initialOpening, 3)} ${unit} along +Y` : snapshot.initialOpening < 0 ? ` · seated upper ${format(-snapshot.initialOpening, 3)} ${unit} along −Y` : ""}</span></div>}
 
           </section>
 
@@ -852,10 +951,30 @@ export function WearApp() {
             <h2 id="jaw-motion-heading">Jaw motion <ArrowDown size={16} /></h2>
             {!isCycles && <>
               <div className="wear-jaw-options" role="group" aria-label="Jaw motion">
-                <button aria-pressed={!fixedJaw} disabled={locked} onClick={() => changeJawMotion("closing")}><ArrowDown size={17} /><strong>Close jaw</strong><span>Tooth contact + optional vegetation</span></button>
+                <button aria-pressed={!fixedJaw && !hinged} disabled={locked} onClick={() => changeJawMotion("closing")}><ArrowDown size={17} /><strong>Translate along Y</strong><span>Straight closure</span></button>
+                <button aria-pressed={hinged} disabled={locked} onClick={() => changeJawMotion("hinge")}><Rotate3d size={17} /><strong>Hinged closure</strong><span>Lower jaw rotates</span></button>
                 <button aria-pressed={fixedJaw} disabled={locked || chipThickness > 0 || (snapshot?.chipThickness ?? 0) > 0} onClick={() => changeJawMotion("fixed")}><Leaf size={17} /><strong>Hold jaw fixed</strong><span>Vegetation wear only</span></button>
               </div>
-              {(chipThickness > 0 || (snapshot?.chipThickness ?? 0) > 0) && <div className="wear-fixed-preparation">
+              {hinged && <fieldset className="wear-pose wear-hinge-panel">
+                <legend>Hinge position</legend>
+                <div className="wear-field-pair">
+                  <NumberField label="Rear tooth to hinge · X" value={hingeDistance} min={0.001} step="any" suffix={unit} disabled={locked || setupStarted} onChange={value => {
+                    setHingeDistance(value); invalidateSetup("Hinge position changed. Prepare the grid to apply it.");
+                  }} />
+                  <NumberField label="Vertical offset · Y" value={hingeOffset} step="any" suffix={unit} disabled={locked || setupStarted} onChange={value => {
+                    setHingeOffset(value); invalidateSetup("Hinge height changed. Prepare the grid to apply it.");
+                  }} />
+                </div>
+                {previewPose && <HingeMotionControls pose={previewPose} fraction={motionFraction} onFraction={setMotionFraction}
+                  unit={unit} prepared={!!preparedStroke} />}
+                <p className="wear-note">X measures straight back from {crownRows || !info ? "the rear lower crown center" : "the estimated rear end of the lower mesh at occlusal height"}. Its default is 10 cm for millimetre-scale teeth. Positive Y raises the joint at that X position.</p>
+                {!validHinge && <p className="wear-warning">Enter a positive hinge distance and a finite vertical offset.</p>}
+                <label className="wear-check"><input type="checkbox" checked={showHinge} onChange={event => { setShowHinge(event.target.checked); if (event.target.checked) setFitKey(k => k + 1); }} /> Show hinge guides</label>
+                {showHinge && <p className="wear-note">Blue guides show X and Y in the setup pose. The gold radius follows the rear tooth.</p>}
+                {!viewingMotion && hingeFrame && snapshot && <p className="wear-note">Lower jaw rotation from setup <strong>{format(hingeFrame.angleDegrees, 2)}°</strong></p>}
+              </fieldset>}
+              {hinged && spreadControl}
+              {!hinged && (chipThickness > 0 || (snapshot?.chipThickness ?? 0) > 0) && <div className="wear-fixed-preparation">
                 <p>This setup uses thin-wall chipping, which cannot run with vegetation. Rebuilding turns chipping off and resets wear to the unworn setup.</p>
                 <button className="wear-secondary full" disabled={!original || locked || !validSetup || !validCrownSpacing || !validContactSpread || !validStartingGap || !Number.isFinite(spacing) || spacing <= 0} onClick={() => prepare(false, true)}>Rebuild for fixed-jaw vegetation</button>
               </div>}
@@ -894,10 +1013,10 @@ export function WearApp() {
               {!validRun && <p className="wear-warning">Use positive, finite pull distances and valid vegetation settings below.</p>}
             </> : <>
             <label className="wear-field"><span>Preset stopping point</span><select value={stopMode} disabled={locked} onChange={e => setStopMode(e.target.value as "contact" | "total")}><option value="contact">Distance beyond initial {gaussianPrepared ? "direct" : "first"} contact</option><option value="total">Total closure from prepared pose</option></select></label>
-            <div className="wear-field-pair"><NumberField label="Stop distance" value={depth} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setDepth} /><NumberField label="Closure increment" value={step} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setStep} /></div>
+            <div className="wear-field-pair"><NumberField label={hinged ? "Stop distance · rear arc" : "Stop distance"} value={depth} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setDepth} /><NumberField label={hinged ? "Increment · rear arc" : "Closure increment"} value={step} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setStep} /></div>
             <div className="wear-share"><div><span>Wear allocation</span><strong>{share}% upper / {100 - share}% lower</strong></div><input aria-label="Upper wear percentage" type="range" min={0} max={100} step={5} value={share} disabled={locked || closure > 0} onChange={e => setShare(Number(e.target.value))} /><div className="wear-range-labels"><span>Lower only</span><span>Equal</span><span>Upper only</span></div></div>
-            <p className="wear-note">Equal wear removes the same local depth from both rows. The upper translates −Y; the lower stays fixed. Tooth-to-tooth wear stays active during closure, including when vegetation is enabled.</p>
-            {gaussianPrepared && <p className="wear-note">The stopping reference and projected contact area measure direct same-cell contact. Gaussian neighboring-cell wear can begin earlier.</p>}
+            <p className="wear-note">{hinged ? "Each lower tooth travels an arc about the same joint. The stop distance and increment measure travel at the rear tooth. Farther teeth travel farther per degree. The wear share divides overlapping material along each contact arc." : "The upper translates along −Y. At direct contact, the wear share divides the overlap along Y between the two teeth. A 50/50 split removes equal depths while both have material."}</p>
+            {gaussianPrepared && <p className="wear-note">{hinged ? "The stopping reference and contact area use direct contact along the same arc. Wear from neighboring arcs can begin earlier." : "The stopping reference and projected contact area measure direct same-cell contact. Gaussian neighboring-cell wear can begin earlier."}</p>}
             </>}
 
             {!isCycles && !fixedJaw && snapshot && closure < first && <button className="wear-text-button" disabled={!canAdvance} onClick={contactJump}>Move to initial {gaussianPrepared ? "direct-contact" : "first-contact"} closure <ChevronRight size={12} /></button>}
@@ -905,12 +1024,12 @@ export function WearApp() {
             {snapshot && (isCycles ? cycleTarget < completedCycles : fixedJaw ? pullTarget < cumulativePull - 1e-8 : target < closure - 1e-8) && <p className="wear-warning">Reset the run to use a stopping point before the current {isCycles ? "bite count" : fixedJaw ? "cumulative pull distance" : "closure"}.</p>}
           </section>
 
-          <section className="wear-section wear-vegetation-section" hidden={panel !== "run"}>
+          <section className="wear-section wear-vegetation-section" hidden={panel !== "run" || hinged}>
             <h2>Vegetation abrasion <Leaf size={15} /></h2>
             {isCycles && <p className="wear-note">Vegetation mode is available with geometric closure. Repeated bite cycles currently model tooth-to-tooth contact only.</p>}
             <label className="wear-check"><input type="checkbox" checked={vegetationEnabled} disabled={vegetationLocked || fixedJaw} onChange={e => setVegetationEnabled(e.target.checked)} /> Enable sideways branch stripping</label>
             {!isCycles && <p className="wear-note">Vegetation wears surfaces as it slides alongside them, including areas without tooth-to-tooth contact. A head-on obstruction alone does not cause abrasion.</p>}
-            {!isCycles && vegetationEnabled && <>
+            {translationalGrid && vegetationEnabled && <>
               <label className="wear-field"><span>Vegetation path</span><select value={vegetationPathMode} disabled={vegetationLocked} onChange={e => setVegetationPathMode(e.target.value as "straight" | "flexible")}><option value="flexible">Flexible around teeth</option><option value="straight">Straight sliding paths</option></select></label>
               <label className="wear-field"><span>Pull direction</span><select value={vegetationDirection} disabled={vegetationLocked} onChange={e => setVegetationDirection(e.target.value as VegetationDirection)}><option value="+x">+X · left to right in front view</option><option value="-x">−X · right to left in front view</option><option value="+z">+Z · toward the front view</option><option value="-z">−Z · away from the front view</option></select></label>
               <div className="wear-field-pair"><NumberField label="Incoming band centre Y" value={vegetationCenterY} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationCenterY} /><NumberField label="Incoming thickness" value={vegetationThickness} min={0.001} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationThickness} /></div>
@@ -976,7 +1095,7 @@ export function WearApp() {
               <div className={`wear-compute-status ${compute.backend}`} role="status" aria-live="polite">
                 <strong>{computeSwitching || compute.backend === "initializing" ? <><LoaderCircle size={11} className="spin" /> Checking compute backend…</> : compute.backend === "webgpu" ? "GPU + CPU" : compute.preference === "cpu" ? "CPU reference" : "CPU fallback"}</strong>
                 {!computeSwitching && compute.backend !== "initializing" && <>
-                  <span>{compute.backend === "webgpu" ? `GPU: ${gpuStages.join(", ") || "no active stages"}. CPU: ${cpuStages.join(", ")}.` : isCycles ? "Contact pressure, sliding, wear, and surface generation on CPU." : "Wear, routing, and surface generation on CPU."}</span>
+                  <span>{compute.backend === "webgpu" ? `GPU: ${gpuStages.join(", ") || "no active stages"}. CPU: ${cpuStages.join(", ")}.` : isCycles ? "Contact pressure, sliding, wear, and surface generation on CPU." : hinged ? "Arc sampling, contact wear and mesh generation on CPU." : "Wear, routing, and surface generation on CPU."}</span>
                   {compute.label && <span className="wear-compute-device">{compute.label}</span>}
                   {compute.reason && <span>{compute.reason}</span>}
                 </>}
@@ -989,10 +1108,10 @@ export function WearApp() {
         </aside>
 
         <section className="wear-results" aria-label="Wear measurements">
-          <div className="wear-progress-block"><div><span className="wear-eyebrow">{running ? "RUNNING" : !isCycles && (fixedJaw ? noMaterial : snapshot?.materialExhausted) ? "MATERIAL EXHAUSTED" : complete ? "STOPPING POINT REACHED" : snapshot ? "READY TO ADVANCE" : "SESSION PROGRESS"}</span><strong>{format(percent, 0)}<small>%</small></strong></div><div className="wear-progress-track"><i style={{ width: `${percent}%` }} /></div><p>{isCycles ? `${format(completedCycles, 0)} / ${format(cycleTarget, 0)} bites` : fixedJaw ? `${format(cumulativePull, 3)} / ${format(pullTarget, 3)} ${unit} vegetation pull · jaw held at ${format(closure, 3)} ${unit}` : `${format(closure, 3)} / ${snapshot ? format(target, 3) : "—"} ${unit} closure`}</p></div>
+          <div className="wear-progress-block"><div><span className="wear-eyebrow">{running ? "RUNNING" : !isCycles && (fixedJaw ? noMaterial : snapshot?.materialExhausted) ? "MATERIAL EXHAUSTED" : complete ? "STOPPING POINT REACHED" : snapshot ? "READY TO ADVANCE" : "SESSION PROGRESS"}</span><strong>{format(percent, 0)}<small>%</small></strong></div><div className="wear-progress-track"><i style={{ width: `${percent}%` }} /></div><p>{isCycles ? `${format(completedCycles, 0)} / ${format(cycleTarget, 0)} bites` : fixedJaw ? `${format(cumulativePull, 3)} / ${format(pullTarget, 3)} ${unit} vegetation pull · jaw held at ${format(closure, 3)} ${unit}` : `${format(closure, 3)} / ${snapshot ? format(target, 3) : "—"} ${unit} ${hinged ? "rear-tooth arc" : "closure"}`}</p></div>
           <Metric label="Upper removed" value={format(snapshot?.removedUpperVolume)} unit={`${unit}³`} color="upper" />
           <Metric label="Lower removed" value={format(snapshot?.removedLowerVolume)} unit={`${unit}³`} color="lower" />
-          <Metric label={isCycles ? "Contact at peak load" : gaussianPrepared ? "Projected direct contact" : "Projected contact"} value={format(isCycles ? cycle?.contactArea : snapshot?.contactArea)} unit={`${unit}²`} />
+          <Metric label={isCycles ? "Contact at peak load" : hinged ? "Direct contact across closing arcs" : gaussianPrepared ? "Projected direct contact" : "Projected contact"} value={format(isCycles ? cycle?.contactArea : snapshot?.contactArea)} unit={`${unit}²`} />
           <div className="wear-chart"><span>Removed volume / {isCycles ? "bite count" : fixedJaw ? "vegetation pull" : "closure"}</span><WearChart history={history} cycles={isCycles} vegetation={fixedJaw} /></div>
         </section>
       </main>

@@ -1,6 +1,6 @@
 import { PLYLoader } from "three/examples/jsm/loaders/PLYLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
-import { advanceWearAsync, getWearSnapshot, prepareWear, pullVegetationAsync, type VegetationSettings, type WearGeometry, type WearState } from "./engine";
+import { advanceWearAsync, getWearSnapshot, prepareWear, pullVegetationAsync, type VegetationSettings, type WearGeometry, type WearSnapshot, type WearState } from "./engine";
 import { type VegetationTrace } from "./slidingVegetation";
 import { WearComputeBackend } from "./computeBackend";
 import { encodeWearPly } from "./export";
@@ -9,6 +9,12 @@ import { identityUpperSetupPose, isValidUpperSetupPose, transformUpperGeometry }
 import { advanceBiteCycle, emptyBiteCycleMetrics, validateBiteCycleSettings, type BiteCycleMetrics } from "./biteCycles";
 import { bakeCrownRow, createCrownRows, crownRowPitch, spaceCrownRows, identityCrownRotations, indexCrownGeometry, isValidCrownRotations, type CrownRowLayout } from "./crownRows";
 import { createCrownSpacingChecker } from "./crownSpacing";
+import {
+  advanceHingeWear, hingeSnapshot, hingeWorldGeometry, prepareHingeWear,
+  type HingeClosureSettings, type HingeWearState,
+} from "./hingeClosure";
+import { rearLowerReference } from "./hingeReference";
+import { nextGeometricWearRequest, type GeometricRunSettings } from "./runControl";
 
 let sources: [WearGeometry, WearGeometry] | undefined;
 let info: [SourceInfo, SourceInfo] | undefined;
@@ -16,7 +22,12 @@ let crownRows: [CrownRowLayout, CrownRowLayout] | undefined;
 let state: WearState | undefined;
 let traceSettings: VegetationSettings | undefined;
 let traceRequestId = 0;
-let settings = { spacing: 0.5, autoOpen: true, startingGap: null as number | null, contactSpread: 0, chipThickness: 0, upperPose: identityUpperSetupPose(), lowerPose: identityUpperSetupPose(), crownRotations: identityCrownRotations(), crownPitch: 0, mode: "geometric" as WearMode };
+let settings = {
+  spacing: 0.5, autoOpen: true, startingGap: null as number | null, contactSpread: 0, chipThickness: 0,
+  upperPose: identityUpperSetupPose(), lowerPose: identityUpperSetupPose(),
+  crownRotations: identityCrownRotations(), crownPitch: 0,
+  mode: "geometric" as WearMode, hinge: undefined as HingeClosureSettings | undefined,
+};
 const checkCrownSpacing = createCrownSpacingChecker();
 let cycle: BiteCycleMetrics | undefined;
 const send = (message: WearResponse, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
@@ -66,14 +77,25 @@ function loaded() {
   send({ type: "loaded", upper: sources![0], lower: sources![1], info: info!, suggestedSpacing: Number((span / 400).toPrecision(2)), crownRows });
 }
 
-async function frame(solveMs = 0) {
+function isHinged(solid: WearState): solid is HingeWearState {
+  return "hinge" in solid;
+}
+
+async function meshForOutput(solid: WearState, row: "upper" | "lower") {
+  const mesh = await compute.mesh(solid, row);
+  return isHinged(solid) ? hingeWorldGeometry(solid, mesh, row) : mesh;
+}
+
+async function frame(solveMs = 0, hingeSteps?: WearSnapshot[]) {
+  if (!state) throw new Error("Prepare the wear grid first.");
+  const solid = state;
   const meshStart = performance.now();
-  const upper = await compute.mesh(state!, "upper");
-  const lower = await compute.mesh(state!, "lower");
+  const upper = await meshForOutput(solid, "upper");
+  const lower = await meshForOutput(solid, "lower");
   const meshMs = performance.now() - meshStart, previewStart = performance.now();
   let trace: VegetationTrace | undefined;
-  if (traceSettings && settings.mode === "geometric") {
-    try { trace = await compute.trace(state!, traceSettings); }
+  if (traceSettings && settings.mode === "geometric" && !isHinged(solid)) {
+    try { trace = await compute.trace(solid, traceSettings); }
     catch (error) {
       send({ type: "trace-error", requestId: traceRequestId, message: error instanceof Error ? error.message : String(error) });
       traceSettings = undefined;
@@ -81,17 +103,43 @@ async function frame(solveMs = 0) {
   }
   const transfer = [upper.positions.buffer, upper.colors.buffer, upper.normals.buffer, lower.positions.buffer, lower.colors.buffer, lower.normals.buffer];
   if (trace) transfer.push(trace.pathPositions.buffer, trace.contactPositions.buffer);
-  send({ type: "frame", upper, lower, snapshot: getWearSnapshot(state!), warnings: [...state!.warnings, ...(cycle?.warnings ?? [])], grid: state!.grid, preparation: { autoOpen: settings.autoOpen, startingGap: settings.startingGap, upperPose: settings.upperPose, lowerPose: settings.lowerPose, crownRotations: settings.crownRotations, crownPitch: settings.crownPitch }, trace, traceRequestId: trace ? traceRequestId : undefined, mode: settings.mode, cycle,
-    timings: { solveMs, meshMs, previewMs: performance.now() - previewStart } }, transfer);
+  const hinge = isHinged(solid) ? {
+    origin: solid.hinge.origin,
+    rearPoint: solid.hinge.rearPoint,
+    referenceRadius: solid.hinge.referenceRadius,
+    angleDegrees: ((solid.closure - solid.initialOpening) / solid.hinge.referenceRadius) * 180 / Math.PI,
+  } : undefined;
+  send({
+    type: "frame", upper, lower, grid: solid.grid, mode: settings.mode, cycle, hinge,
+    snapshot: hingeSteps?.at(-1) ?? getWearSnapshot(solid),
+    intermediateSnapshots: hingeSteps?.slice(0, -1),
+    warnings: [...solid.warnings, ...(cycle?.warnings ?? [])],
+    preparation: {
+      autoOpen: settings.autoOpen, startingGap: settings.startingGap, upperPose: settings.upperPose,
+      lowerPose: settings.lowerPose, crownRotations: settings.crownRotations, crownPitch: settings.crownPitch,
+      hinge: settings.hinge,
+    },
+    trace, traceRequestId: trace ? traceRequestId : undefined,
+    timings: { solveMs, meshMs, previewMs: performance.now() - previewStart },
+  }, transfer);
 }
 
 // GPU work yields to the worker event loop. Serialize commands so reset, preview,
 // export and mode changes cannot overtake a partially completed wear transaction.
 let pending = compute.setPreference("auto");
+let hingeRunGeneration = 0;
 self.onmessage = (event: MessageEvent<WearRequest>) => {
-  pending = pending.then(() => handleMessage(event.data));
+  const message = event.data;
+  // A pause only sets a stop flag. The active transaction owns the solid and
+  // always returns its finished geometry, even if pause arrives during meshing.
+  if (message.type === "pause-hinge") {
+    hingeRunGeneration++;
+    return;
+  }
+  const generation = hingeRunGeneration;
+  pending = pending.then(() => handleMessage(message, generation));
 };
-async function handleMessage(message: WearRequest) {
+async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge" }>, generation: number) {
   try {
     switch (message.type) {
       case "compute": await compute.setPreference(message.preference); break;
@@ -116,6 +164,7 @@ async function handleMessage(message: WearRequest) {
         traceSettings = undefined;
         settings.upperPose = identityUpperSetupPose();
         settings.startingGap = null;
+        settings.hinge = undefined;
         settings.lowerPose = identityUpperSetupPose();
         settings.crownRotations = identityCrownRotations();
         settings.crownPitch = crownRows ? crownRowPitch(crownRows[0]) : 0;
@@ -125,6 +174,7 @@ async function handleMessage(message: WearRequest) {
       case "swap": {
         if (!sources || !info) throw new Error("Load two toothrows first.");
         settings.startingGap = null;
+        settings.hinge = undefined;
         sources = [sources[1], sources[0]];
         info = [info[1], info[0]];
         if (crownRows) crownRows = [crownRows[1], crownRows[0]];
@@ -150,9 +200,17 @@ async function handleMessage(message: WearRequest) {
       case "prepare":
       case "reset": {
         if (!sources || !info) throw new Error("Load two toothrows first.");
-        const nextSettings = message.type === "prepare"
-          ? { spacing: message.spacing, autoOpen: message.autoOpen, startingGap: message.mode === "cycles" ? null : message.startingGap ?? null, contactSpread: message.mode === "cycles" ? 0 : message.contactSpread ?? 0, chipThickness: message.mode === "cycles" ? 0 : message.chipThickness ?? 0, upperPose: message.upperPose ?? identityUpperSetupPose(), lowerPose: message.lowerPose ?? identityUpperSetupPose(), crownRotations: message.crownRotations ?? identityCrownRotations(), crownPitch: message.crownPitch ?? (crownRows ? crownRowPitch(crownRows[0]) : 0), mode: message.mode ?? "geometric" as WearMode }
-          : settings;
+        const nextSettings: typeof settings = message.type === "reset" ? settings : {
+          spacing: message.spacing, autoOpen: message.autoOpen, mode: message.mode ?? "geometric", hinge: message.hinge,
+          startingGap: message.mode === "cycles" ? null : message.startingGap ?? null,
+          contactSpread: message.mode === "cycles" ? 0 : message.contactSpread ?? 0,
+          chipThickness: message.mode === "cycles" ? 0 : message.chipThickness ?? 0,
+          upperPose: message.upperPose ?? identityUpperSetupPose(), lowerPose: message.lowerPose ?? identityUpperSetupPose(),
+          crownRotations: message.crownRotations ?? identityCrownRotations(),
+          crownPitch: message.crownPitch ?? (crownRows ? crownRowPitch(crownRows[0]) : 0),
+        };
+        if (nextSettings.hinge && nextSettings.mode !== "geometric") throw new Error("Hinged closure requires the geometric wear model.");
+        if (nextSettings.hinge && nextSettings.chipThickness !== 0) throw new Error("Set thin-wall chipping to zero for hinged closure.");
         if (!isValidUpperSetupPose(nextSettings.upperPose)) throw new Error("Upper setup translation and rotation must contain finite X, Y and Z values within representable model coordinates.");
         if (!isValidUpperSetupPose(nextSettings.lowerPose)) throw new Error("Lower setup translation and rotation must contain finite X, Y and Z values within representable model coordinates.");
         if (!isValidCrownRotations(nextSettings.crownRotations)) throw new Error("Crown rotations must contain finite X, Y and Z angles for both rows.");
@@ -161,13 +219,22 @@ async function handleMessage(message: WearRequest) {
         }
         const nextRows = crownRows ? spaceCrownRows(crownRows, nextSettings.crownPitch) : undefined;
         const pivots = (nextRows ?? info).map(row => row.min.map((value, axis) => value + (row.max[axis] - value) / 2) as [number, number, number]);
-        // Always transform the raw source, including on reset. Sampled surfaces already
-        // include this pose and automatic opening; closure is the only later translation.
+        // Always start from the raw source when changing or resetting the closure path.
         const rowGeometry = sources.map((source, row) => nextRows ? bakeCrownRow(source, nextRows[row], nextSettings.crownRotations[row]) : source);
         const upper = transformUpperGeometry(rowGeometry[0], nextSettings.upperPose, pivots[0]);
         const lower = transformUpperGeometry(rowGeometry[1], nextSettings.lowerPose, pivots[1]);
-        state = prepareWear(upper, lower, { spacing: nextSettings.spacing, autoOpen: nextSettings.autoOpen, startingGap: nextSettings.startingGap, contactSpread: nextSettings.contactSpread, chipThickness: nextSettings.chipThickness,
-          onProgress: (fraction, stage) => send({ type: "progress", fraction, message: stage }) });
+        const preparation = {
+          spacing: nextSettings.spacing, autoOpen: nextSettings.autoOpen, startingGap: nextSettings.startingGap,
+          contactSpread: nextSettings.contactSpread, chipThickness: nextSettings.chipThickness,
+          onProgress: (fraction: number, stage: string) => send({ type: "progress", fraction, message: stage }),
+        };
+        if (nextSettings.hinge) {
+          const rearPoint = rearLowerReference(info[1], nextRows?.[1], nextSettings.lowerPose);
+          state = prepareHingeWear(upper, lower, preparation, nextSettings.hinge, rearPoint);
+          traceSettings = undefined;
+        } else {
+          state = prepareWear(upper, lower, preparation);
+        }
         cycle = nextSettings.mode === "cycles" ? emptyBiteCycleMetrics() : undefined;
         if (nextSettings.mode === "cycles") {
           // A single common closed pose for the entire row. Subsequent cycles use
@@ -203,14 +270,49 @@ async function handleMessage(message: WearRequest) {
       }
       case "advance": {
         if (!state) throw new Error("Prepare the wear grid first.");
-        if (settings.mode !== "geometric") throw new Error("Linear closure is available in geometric mode.");
+        if (settings.mode !== "geometric") throw new Error("Progressive closure is available in geometric mode.");
         const started = performance.now();
-        await advanceWearAsync(state, message.target, message.share, message.vegetation, (solid, settings) => compute.collectContacts(solid, settings), compute);
+        if (isHinged(state)) {
+          if (message.vegetation) throw new Error("Vegetation abrasion requires a linear or fixed jaw.");
+          advanceHingeWear(state, message.target, message.share);
+        } else {
+          await advanceWearAsync(state, message.target, message.share, message.vegetation, (solid, settings) => compute.collectContacts(solid, settings), compute);
+        }
         await frame(performance.now() - started);
+        break;
+      }
+      case "hinge-run": {
+        if (!state || !isHinged(state) || settings.mode !== "geometric")
+          throw new Error("Prepare a geometric hinge grid before running hinged wear.");
+        if (!Number.isFinite(message.target) || message.target < state.closure ||
+            !Number.isFinite(message.step) || message.step <= 0 ||
+            !Number.isFinite(message.share) || message.share < 0 || message.share > 1)
+          throw new Error("Use a valid stop distance, positive closure increment and wear share.");
+        const run: GeometricRunSettings = { jawMotion: "hinge", target: message.target,
+          step: message.step, share: message.share, pullTarget: 0, pullStep: 0 };
+        const steps: WearSnapshot[] = [];
+        let solveMs = 0;
+        const sliceStart = performance.now();
+        let next = nextGeometricWearRequest(hingeSnapshot(state), run);
+        // Contact uses only the updated material intervals. Keep each measured
+        // increment for history and build the display geometry once per slice.
+        while (generation === hingeRunGeneration && next?.type === "advance") {
+          const started = performance.now();
+          advanceHingeWear(state, next.target, message.share);
+          const snapshot = hingeSnapshot(state);
+          solveMs += performance.now() - started;
+          steps.push(snapshot);
+          next = nextGeometricWearRequest(snapshot, run);
+          if (!next || steps.length >= 12 || performance.now() - sliceStart >= 150) break;
+          // Give the separate pause message a turn before starting another increment.
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+        }
+        await frame(solveMs, steps);
         break;
       }
       case "vegetation": {
         if (!state) throw new Error("Prepare the wear grid first.");
+        if (isHinged(state)) throw new Error("Vegetation abrasion requires a linear or fixed jaw.");
         if (settings.mode !== "geometric") throw new Error("Vegetation abrasion is available in geometric mode.");
         const started = performance.now();
         await pullVegetationAsync(state, message.distance, message.settings, (solid, settings) => compute.collectContacts(solid, settings), compute);
@@ -220,6 +322,7 @@ async function handleMessage(message: WearRequest) {
       case "trace": {
         try {
           if (!state) throw new Error("Prepare the wear grid to view vegetation paths.");
+          if (isHinged(state)) throw new Error("Vegetation paths require a linear or fixed jaw.");
           if (settings.mode !== "geometric") throw new Error("Vegetation paths are available in geometric mode.");
           const trace = await compute.trace(state, message.settings);
           traceSettings = { ...message.settings }; traceRequestId = message.requestId;
@@ -233,8 +336,8 @@ async function handleMessage(message: WearRequest) {
       case "trace-off": traceSettings = undefined; break;
       case "export": {
         if (!state) throw new Error("Prepare the wear grid first.");
-        const mesh = await compute.mesh(state, message.row);
-        const buffer = encodeWearPly(mesh, message.row === "upper" ? -state.closure : 0);
+        const mesh = await meshForOutput(state, message.row);
+        const buffer = encodeWearPly(mesh, message.row === "upper" && !isHinged(state) ? -state.closure : 0);
         send({ type: "exported", row: message.row, buffer }, [buffer]);
       }
     }

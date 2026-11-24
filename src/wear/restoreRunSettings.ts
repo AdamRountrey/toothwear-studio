@@ -19,6 +19,7 @@ export interface RestoredRunSettings {
   stopMode: "contact" | "total";
   stopDistance: number;
   jawMotion: JawMotion;
+  hinge?: { distance: number; offset: number };
   targetPullDistance: number;
   pullIncrement: number;
   vegetation: VegetationSettings | null;
@@ -91,7 +92,8 @@ export function restoreRunSettings(report: unknown, current: RestoredRunSettings
     increment: optionalNumber(s, "increment", current.increment, 0, Infinity, true),
     stopMode: s.stopMode === undefined ? current.stopMode : choice(s.stopMode, ["contact", "total"], "stop mode"),
     stopDistance: optionalNumber(s, "stopDistance", current.stopDistance, 0, Infinity, true),
-    jawMotion: choice(s.jawMotion ?? "closing", ["closing", "fixed"], "jaw motion"),
+    jawMotion: choice(s.jawMotion ?? "closing", ["closing", "hinge", "fixed"], "jaw motion"),
+    hinge: undefined,
     // Earlier closing reports wrote these unused fields as null.
     targetPullDistance: s.targetPullDistance == null ? current.targetPullDistance : number(s.targetPullDistance, "targetPullDistance", 0, Infinity, true),
     pullIncrement: s.pullIncrement == null ? current.pullIncrement : number(s.pullIncrement, "pullIncrement", 0, Infinity, true),
@@ -112,6 +114,15 @@ export function restoreRunSettings(report: unknown, current: RestoredRunSettings
       cycle[key] = optionalNumber(s, key, cycle[key]);
     validateBiteCycleSettings(cycle);
   } else {
+    if (next.jawMotion === "hinge") {
+      const hinge = fields(s.hinge, "Geometric hinge");
+      next.hinge = {
+        distance: number(hinge.distance, "hinge distance", 0, Infinity, true),
+        offset: number(hinge.offset, "vertical hinge offset"),
+      };
+      if (next.vegetation || next.chipThickness > 0)
+        throw new Error("Hinged closure requires vegetation and thin-wall chipping to be turned off.");
+    }
     validateContactSpread(spacing, next.contactSpread);
     validateChipThickness(spacing, next.chipThickness);
     if (next.chipThickness > 0 && next.vegetation) throw new Error("Thin-wall chipping cannot be combined with vegetation wear.");

@@ -91,12 +91,16 @@ export type WearViewportProps = {
   onCrownSelect?: (row: ToothRow, index: number) => void;
   onCrownRotationChange?: (row: ToothRow, rotation: [number, number, number]) => void;
   onCrownRotationError?: (message: string) => void;
-  hinge?: { origin: [number, number, number]; axis: [number, number, number]; visible: boolean };
+  hinge?: { origin: [number, number, number]; axis: [number, number, number]; rearPoint?: [number, number, number]; visible: boolean };
   hingeMode?: "translate" | "rotate" | null;
   hingeEditable?: boolean;
   onHingeChange?: (origin: [number, number, number], axis: [number, number, number]) => void;
   /** Display-only opening about the closed-pose hinge, in signed degrees. */
   hingePreviewAngle?: number;
+  /** Prepared lower surfaces already contain this rotation. Apply it to the unworn ghost and radius guide. */
+  lowerHingeAngle?: number;
+  /** Preview the unworn lower row at this absolute angle from its configured pose. */
+  hingeMotionPreviewAngle?: number;
   /** Source geometry does not contain the automatic opening baked into prepared wear surfaces. */
   originalUpperOffsetY?: number;
   lowerOffsetY?: number;
@@ -131,7 +135,11 @@ type ViewportState = {
   controls: OrbitControls;
   upperGizmo: { controls: TransformControls; pivot: Group; scene: Scene; pointerId: number | null; target: GizmoTarget; crownMode?: CrownGizmoMode;
     crownDrag?: { row: ToothRow; index: number; rotation: [number, number, number]; wholeRow: [number, number, number]; mode: Exclude<CrownGizmoMode, "free">; reference: CrownReference; frame: Quaternion } };
-  hingeGuide: { group: Group; arrows: ArrowHelper[]; center: Mesh<SphereGeometry, MeshBasicMaterial> };
+  hingeGuide: {
+    group: Group; arrows: ArrowHelper[]; center: Mesh<SphereGeometry, MeshBasicMaterial>;
+    radius: LineSegments<BufferGeometry, LineDashedMaterial>;
+    dimensions: LineSegments<BufferGeometry, LineBasicMaterial>;
+  };
   renderer: WebGLRenderer;
   grid: GridHelper;
   axes: AxesHelper;
@@ -166,8 +174,24 @@ class WearAmbientOcclusion extends GTAOPass {
   }
 }
 
-/** A Y-up scene. Closing the upper row uses world -Y after its setup pose. */
-export function WearViewport(props: WearViewportProps) {
+/** Preview swaps to the unworn sources, leaving prepared surfaces available when the preview ends. */
+function motionPreviewProps(props: WearViewportProps): WearViewportProps {
+  if (props.hingeMotionPreviewAngle === undefined || !props.hinge) return props;
+  return {
+    ...props,
+    upper: props.originalUpper ?? props.upper,
+    lower: props.originalLower ?? props.lower,
+    upperPoseBaked: false, lowerPoseBaked: false,
+    upperOffsetY: 0, originalUpperOffsetY: 0, lowerOffsetY: 0,
+    lowerHingeAngle: props.hingeMotionPreviewAngle,
+    showOriginal: false,
+    upperPoseEditable: false, lowerPoseEditable: false, hingeEditable: false,
+    crownEdit: undefined, toothAxes: undefined, onCrownSelect: undefined,
+  };
+}
+
+export function WearViewport(input: WearViewportProps) {
+  const props = motionPreviewProps(input);
   const containerRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef<ViewportState>();
   const propsRef = useRef(props);
@@ -234,7 +258,19 @@ export function WearViewport(props: WearViewportProps) {
     hingeGroup.visible = false;
     const hingeArrows = [1, -1].map(sign => new ArrowHelper(new Vector3(sign, 0, 0), new Vector3(), 1, "#f7ba68"));
     const hingeCenter = new Mesh(new SphereGeometry(1, 12, 8), new MeshBasicMaterial({ color: "#ffe2aa", depthTest: false, depthWrite: false, toneMapped: false }));
-    hingeGroup.add(...hingeArrows, hingeCenter);
+    const radius = new LineSegments(
+      new BufferGeometry()
+        .setAttribute("position", new BufferAttribute(new Float32Array(6), 3))
+        .setAttribute("lineDistance", new BufferAttribute(new Float32Array(2), 1)),
+      new LineDashedMaterial({ color: "#f7ba68", depthTest: false, depthWrite: false, toneMapped: false })
+    );
+    radius.frustumCulled = false;
+    const dimensions = new LineSegments(
+      new BufferGeometry().setAttribute("position", new BufferAttribute(new Float32Array(12), 3)),
+      new LineBasicMaterial({ color: "#a4d2ef", depthTest: false, depthWrite: false, toneMapped: false })
+    );
+    dimensions.frustumCulled = false;
+    hingeGroup.add(...hingeArrows, hingeCenter, dimensions, radius);
     hingeGroup.traverse(object => {
       object.userData.excludeFromWearAO = true;
       object.renderOrder = 5;
@@ -329,7 +365,7 @@ export function WearViewport(props: WearViewportProps) {
     const state: ViewportState = {
       scene, camera, controls, renderer, grid, axes, toothAxisGuide,
       upperGizmo: { controls: upperTransform, pivot: upperPivot, scene: gizmoScene, pointerId: null, target: "upper" },
-      hingeGuide: { group: hingeGroup, arrows: hingeArrows, center: hingeCenter },
+      hingeGuide: { group: hingeGroup, arrows: hingeArrows, center: hingeCenter, radius, dimensions },
       surfaces: {}, geometryCache: new Map(), fitted: false, dirty: true,
       composer, ao, hemisphere, key, fill, rim, modelRadius: 1, lightDirection: new Vector3(),
       vegetationGuide: { group: vegetationGroup, box: vegetationBox, outline: vegetationOutline, bendOutline: vegetationBendOutline, arrows: vegetationArrows },
@@ -504,6 +540,8 @@ export function WearViewport(props: WearViewportProps) {
       for (const arrow of vegetationArrows) arrow.dispose();
       for (const arrow of hingeArrows) arrow.dispose();
       hingeCenter.geometry.dispose(); hingeCenter.material.dispose();
+      radius.geometry.dispose(); radius.material.dispose();
+      dimensions.geometry.dispose(); dimensions.material.dispose();
       for (const overlay of [vegetationPaths, slidingContacts]) { overlay.geometry.dispose(); overlay.material.dispose(); }
       disposeBundleSleeves(state);
       scene.clear();
@@ -542,7 +580,7 @@ export function WearViewport(props: WearViewportProps) {
     syncHingeGuide(state, props);
     syncVegetationGuide(state, props);
     state.dirty = true;
-  }, [props.upperOffsetY, props.originalUpperOffsetY, props.lowerOffsetY, props.upperPose, props.upperPivot, props.upperPoseBaked, props.lowerPose, props.lowerPivot, props.lowerPoseBaked, props.showUpper, props.showLower, props.showOriginal, props.hinge, props.hingePreviewAngle]);
+  }, [props.upperOffsetY, props.originalUpperOffsetY, props.lowerOffsetY, props.upperPose, props.upperPivot, props.upperPoseBaked, props.lowerPose, props.lowerPivot, props.lowerPoseBaked, props.showUpper, props.showLower, props.showOriginal, props.hinge, props.hingePreviewAngle, props.lowerHingeAngle]);
 
   useEffect(() => {
     const state = stateRef.current;
@@ -886,10 +924,11 @@ function syncVisibilityAndPose(state: ViewportState, props: WearViewportProps) {
   const upperSetupMatrix = getRowSetupMatrix(state, props, "upper");
   const lowerSetupMatrix = getRowSetupMatrix(state, props, "lower");
   const previewMatrix = new Matrix4();
-  if (props.hinge && props.hingePreviewAngle && Number.isFinite(props.hingePreviewAngle)) {
+  const angle = props.lowerHingeAngle ?? props.hingePreviewAngle;
+  if (props.hinge && angle && Number.isFinite(angle)) {
     const origin = new Vector3(...props.hinge.origin);
     previewMatrix.makeTranslation(origin.x, origin.y, origin.z)
-      .multiply(new Matrix4().makeRotationAxis(new Vector3(...props.hinge.axis).normalize(), props.hingePreviewAngle * Math.PI / 180))
+      .multiply(new Matrix4().makeRotationAxis(new Vector3(...props.hinge.axis).normalize(), angle * Math.PI / 180))
       .multiply(new Matrix4().makeTranslation(-origin.x, -origin.y, -origin.z));
   }
   for (const name of SURFACES) {
@@ -907,7 +946,12 @@ function syncVisibilityAndPose(state: ViewportState, props: WearViewportProps) {
     if (original || !(upper ? props.upperPoseBaked : props.lowerPoseBaked)) mesh.matrix.copy(upper ? upperSetupMatrix : lowerSetupMatrix);
     else mesh.matrix.identity();
     mesh.matrix.elements[13] += offsetY;
-    if (upper) mesh.matrix.premultiply(previewMatrix);
+    // The raw lower crown and base rotate together in world space after setup.
+    // A prepared lower mesh already includes this rotation in its vertices.
+    const rotatesWithHinge = props.lowerHingeAngle === undefined
+      ? upper
+      : !upper && (original || !props.lowerPoseBaked);
+    if (rotatesWithHinge) mesh.matrix.premultiply(previewMatrix);
     mesh.updateMatrixWorld(true);
     surface.mesh.visible = (upper ? props.showUpper : props.showLower) && (!original || props.showOriginal);
   }
@@ -925,6 +969,31 @@ function syncHingeGuide(state: ViewportState, props: WearViewportProps) {
     arrow.setLength(length, length * 0.07, length * 0.035);
   });
   guide.center.scale.setScalar(length * 0.018);
+  const radius = guide.radius;
+  radius.visible = !!props.hinge.rearPoint;
+  guide.dimensions.visible = false;
+  if (props.hinge.rearPoint) {
+    const reference = new Vector3(...props.hinge.rearPoint).sub(guide.group.position);
+    const angle = (props.lowerHingeAngle ?? 0) * Math.PI / 180;
+    // These two setup dimensions stay fixed while the gold radius follows the jaw.
+    guide.dimensions.visible = reference.y !== 0 || angle !== 0;
+    if (guide.dimensions.visible) {
+      const vertices = guide.dimensions.geometry.getAttribute("position") as BufferAttribute;
+      vertices.setXYZ(1, 0, reference.y, 0);
+      vertices.setXYZ(2, 0, reference.y, 0);
+      vertices.setXYZ(3, reference.x, reference.y, reference.z);
+      vertices.needsUpdate = true;
+    }
+    const endpoint = reference.applyAxisAngle(axis, angle);
+    const positions = radius.geometry.getAttribute("position") as BufferAttribute;
+    positions.setXYZ(1, endpoint.x, endpoint.y, endpoint.z);
+    positions.needsUpdate = true;
+    radius.material.dashSize = length * 0.042;
+    radius.material.gapSize = length * 0.027;
+    const distances = radius.geometry.getAttribute("lineDistance") as BufferAttribute;
+    distances.setX(1, endpoint.length());
+    distances.needsUpdate = true;
+  }
 }
 
 function updateLighting(state: ViewportState, props: WearViewportProps) {

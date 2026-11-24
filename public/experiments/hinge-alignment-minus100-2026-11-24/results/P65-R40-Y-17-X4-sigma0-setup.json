@@ -1,0 +1,73 @@
+{
+  "application": "Toothwear Studio",
+  "version": 13,
+  "mode": "geometric",
+  "name": "P65-R40-Y-17-X4 \u00b7 hinge Y \u2212100",
+  "usageNotice": "Experimental \u2014 not for research use.",
+  "sources": [
+    "Camarasaurus_crown_hole_lower.stl",
+    "Camarasaurus_crown_hole_upper.stl"
+  ],
+  "setup": {
+    "upper": {
+      "translation": [
+        4,
+        0,
+        0
+      ],
+      "rotationDegrees": [
+        0,
+        0,
+        0
+      ]
+    },
+    "lower": {
+      "translation": [
+        0,
+        0,
+        0
+      ],
+      "rotationDegrees": [
+        0,
+        0,
+        0
+      ]
+    },
+    "crowns": {
+      "countPerRow": 6,
+      "pitch": 27.809,
+      "rotationsDegrees": [
+        [
+          41.23636725120529,
+          -2.6103537078351216,
+          14.072757240033749
+        ],
+        [
+          -41.236370343529515,
+          -2.610362608009216,
+          -14.072762460642252
+        ]
+      ],
+      "linkAngles": true,
+      "yawConvention": "upright-edge-aligned-v1"
+    }
+  },
+  "settings": {
+    "mode": "geometric",
+    "jawMotion": "hinge",
+    "hinge": {
+      "distance": 200,
+      "offset": -100
+    },
+    "spacing": 0.25,
+    "startingGap": 0.1,
+    "autoOpen": true,
+    "upperWearShare": 0.5,
+    "increment": 0.25,
+    "stopMode": "total",
+    "stopDistance": 18,
+    "vegetation": false,
+    "chipThickness": 0,
+    "contactSpread": 0
+  }
+}

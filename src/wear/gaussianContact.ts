@@ -54,8 +54,9 @@ export function hasGaussianNeighbors(state: WearState): boolean {
   return sigma > 0 && kernel(state.grid.spacing, sigma).length > 0;
 }
 
-// The usual geometric grid has one full footprint per cell. Its areas cancel
-// out of pair depths, and direct indices avoid all adaptive-patch bookkeeping.
+// A full grid cell has one contact footprint in (X,Z) or, for a hinge,
+// (radius,Z). Rigid angular closure advances all hinged intervals by the
+// same reference travel, while their physical arc lengths vary by radius.
 function gaussianGridStep(state: WearState, targetClosure: number, upperWearShare: number, entries: KernelEntry[]): number {
   const columns = state.columns;
   const count = columns.length;
@@ -67,6 +68,7 @@ function gaussianGridStep(state: WearState, targetClosure: number, upperWearShar
   const { upperDepth, lowerDepth } = doses;
   upperDepth.fill(0); lowerDepth.fill(0);
   const { nx, nz, spacing } = state.grid;
+  const area = spacing * spacing;
   const startClosure = state.closure, lowerWearShare = 1 - upperWearShare;
   let highestLower = -Infinity;
   for (const column of columns) {
@@ -82,6 +84,7 @@ function gaussianGridStep(state: WearState, targetClosure: number, upperWearShar
     // the free-approach closure bound when all same-cell opposition is gone.
     if (upper.min >= highestLower + targetClosure) continue;
     const upperCapacity = upperWearShare > 0 ? (upper.max - upper.min) / upperWearShare : Infinity;
+    const upperMetric = column.volumePerTravel ?? area;
     const x = cell % nx, z = Math.floor(cell / nx);
     for (let k = 0; k < entries.length; k++) {
       const entry = entries[k];
@@ -96,19 +99,30 @@ function gaussianGridStep(state: WearState, targetClosure: number, upperWearShar
       reachedClosure = Math.max(reachedClosure, Math.min(targetClosure, exitClosure));
       const travel = Math.min(targetClosure, exitClosure) - Math.max(startClosure, upper.min - lower.max);
       if (!(travel > 0)) continue;
-      const lowerCapacity = lowerWearShare > 0 ? (lower.max - lower.min) / lowerWearShare : Infinity;
-      const weightedDose = entry.weight * Math.min(travel, upperCapacity, lowerCapacity);
-      upperDepth[cell] += upperWearShare * weightedDose;
-      lowerDepth[neighbor] += lowerWearShare * weightedDose;
+      let upperFraction = upperWearShare, lowerFraction = lowerWearShare, upperLimit = upperCapacity;
+      const lowerMetric = lowerColumn.volumePerTravel ?? area;
+      if (upperMetric !== lowerMetric) {
+        // Split one overlap in solver travel. Physical volume is travel times
+        // each endpoint's own metric, so angular recession shares must satisfy
+        // upperFraction * upperMetric : lowerFraction * lowerMetric = s : (1-s).
+        const denominator = upperWearShare * lowerMetric + lowerWearShare * upperMetric;
+        upperFraction = upperWearShare * lowerMetric / denominator;
+        lowerFraction = lowerWearShare * upperMetric / denominator;
+        upperLimit = upperFraction > 0 ? (upper.max - upper.min) / upperFraction : Infinity;
+      }
+      const lowerLimit = lowerFraction > 0 ? (lower.max - lower.min) / lowerFraction : Infinity;
+      const weightedDose = entry.weight * Math.min(travel, upperLimit, lowerLimit);
+      upperDepth[cell] += upperFraction * weightedDose;
+      lowerDepth[neighbor] += lowerFraction * weightedDose;
     }
   }
-  const area = spacing * spacing;
   for (let cell = 0; cell < count; cell++) {
     const column = columns[cell];
+    const metric = column.volumePerTravel ?? area;
     if (upperDepth[cell] > 0) {
       const upper = column.upper[column.upperStart];
       const min = Math.min(upper.max, upper.min + upperDepth[cell]);
-      state.removedUpperVolume += (min - upper.min) * area;
+      state.removedUpperVolume += (min - upper.min) * metric;
       column.upper[column.upperStart] = { ...upper, min, vegetationMin: false,
         ...((state.chipThickness ?? 0) > 0 ? { contactMin: min } : {}) };
       if (min >= upper.max) column.upperStart++;
@@ -116,13 +130,14 @@ function gaussianGridStep(state: WearState, targetClosure: number, upperWearShar
     if (lowerDepth[cell] > 0) {
       const lower = column.lower[column.lowerEnd];
       const max = Math.max(lower.min, lower.max - lowerDepth[cell]);
-      state.removedLowerVolume += (lower.max - max) * area;
+      state.removedLowerVolume += (lower.max - max) * metric;
       column.lower[column.lowerEnd] = { ...lower, max, vegetationMax: false,
         ...((state.chipThickness ?? 0) > 0 ? { contactMax: max } : {}) };
       if (max <= lower.min) column.lowerEnd--;
     }
   }
-  return highestLower === -Infinity ? reachedClosure : Math.max(reachedClosure, gaussianClosureBound(state, targetClosure));
+  if (reachedClosure === targetClosure || highestLower === -Infinity) return reachedClosure;
+  return Math.max(reachedClosure, gaussianClosureBound(state, targetClosure));
 }
 
 function workspace(state: WearState): Workspace {
