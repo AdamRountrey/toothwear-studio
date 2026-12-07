@@ -1,0 +1,66 @@
+.wear-wafer-key {
+  position: absolute;
+  bottom: 50px;
+  left: 22px;
+  width: max-content;
+  max-width: min(310px, calc(100% - 44px));
+  padding: 9px 12px;
+  border: 1px solid #47606b;
+  border-radius: 6px;
+  color: #ccdae1;
+  background: #14232df2;
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.wear-wafer-key-head,
+.wear-wafer-key-head label,
+.wear-wafer-symbols,
+.wear-wafer-symbols span,
+.wear-wafer-site {
+  display: flex;
+  align-items: center;
+}
+.wear-wafer-key-head, .wear-wafer-site { justify-content: space-between; gap: 12px; }
+.wear-wafer-key-head strong { color: #edf5ee; font-size: 12px; font-weight: 650; }
+.wear-wafer-key-head label { gap: 5px; color: #b9cbd4; cursor: pointer; }
+.wear-wafer-key-head input { accent-color: #98c7b8; margin: 0; }
+.wear-wafer-symbols { gap: 12px; flex-wrap: wrap; margin-top: 5px; }
+.wear-wafer-symbols span { gap: 5px; }
+.wear-wafer-symbols i { display: inline-block; width: 8px; height: 8px; }
+.wear-wafer-symbols .wafer-free, .wear-wafer-symbols .wafer-loaded { width: 12px; border-radius: 3px; }
+.wear-wafer-focus { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
+.wear-wafer-focus button { border-radius: 3px; border: 1px solid #526f75; background: #253d44; color: #e9f3ec; padding: 3px 7px; }
+.wear-wafer-focus button:hover { background: #38545a; }
+.wear-wafer-focus span { color: #cee2da; text-transform: capitalize; }
+.wear-wafer-symbols .wafer-top-path, .wear-wafer-symbols .wafer-lower-path { width: 13px; height: 0; }
+.wafer-top-path { border-top: 2px solid #fff2cd; }
+.wafer-lower-path { border-top: 2px dashed #6be6e8; }
+.wafer-free { background: #9ad66a; }
+.wafer-loaded { background: #ffb345; }
+.wafer-torn { color: #e694cf; font-size: 16px; line-height: .7; }
+.wafer-upper { background: #fff2cd; transform: rotate(45deg) scale(.82); }
+.wafer-lower { border-radius: 50%; background: #6be6e8; }
+.wear-wafer-key details { border-top: 1px solid #38505b; margin-top: 7px; padding-top: 5px; }
+.wear-wafer-key summary { cursor: pointer; color: #cee2dc; }
+.wear-wafer-site { margin-top: 7px; }
+.wear-wafer-site input {
+  width: 4.5em; background: #1b303a; border: 1px solid #65838d;
+  border-radius: 3px; color: #e6f1f1; padding: 2px 3px;
+}
+.wear-wafer-site strong { font-weight: 550; text-transform: capitalize; }
+.wear-wafer-key p { margin: 4px 0 1px; }
+.wear-wafer-tip { max-width: 265px; margin-top: 4px; }
+.wear-wafer-tip select { color: #edf5ee; background: #253d44; border: 1px solid #526f75; border-radius: 3px; }
+.wafer-tip-key { display: inline-block; width: 12px; border-top: 2px solid #e296ff; vertical-align: middle; }
+.wear-wafer-key .wear-wafer-note { color: #aac1c8; font-size: 10px; }
+.wear-wafer-slip { display: grid; grid-template-columns: auto minmax(30px, 1fr) auto; align-items: center; gap: 1px 7px; }
+.wear-wafer-slip i { height: 4px; background: #344954; border-radius: 2px; overflow: hidden; }
+.wear-wafer-slip b { display: block; height: 100%; background: #fff2cd; }
+.wear-wafer-slip i:nth-of-type(2) b { background: #6be6e8; }
+.wear-stage:has(.wear-wafer-key) .wear-legend { display: none; }
+.wear-stage:has(.wear-contact-key) .wear-wafer-key { left: auto; right: 22px; bottom: auto; top: 66px; }
+@media (max-width: 800px) {
+  .wear-wafer-key { left: 12px; bottom: 44px; max-width: min(280px, calc(100% - 24px)); font-size: 10px; }
+  .wear-stage:has(.wear-contact-key) .wear-wafer-key { right: 12px; bottom: auto; top: 64px; }
+}

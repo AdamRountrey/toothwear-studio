@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ACESFilmicToneMapping,
   ArrowHelper,
@@ -47,6 +47,15 @@ import { createUpperSetupMatrix, type UpperSetupPose } from "./upperPose";
 import type { CrownReference } from "./crownOrientation";
 import { crownGizmoAxis, crownRotationForGizmoDrag, type CrownGizmoMode } from "./crownGizmo";
 import { createToothAxisGuide, updateToothAxisGuide, type ToothAxisGuide } from "./toothAxisGuide";
+import { lowerHingeDisplayAngles } from "./hingePreview";
+import type { BiteContactMap } from "./protocol";
+import { makeBiteContactTiles, type BiteContactMetric, type BiteContactSelection } from "./biteContactDisplay";
+import { sampleFoodWaferPreview, type FoodWaferPreview } from "./foodWafer";
+import { chooseWaferSample, createWaferDisplay, waferPatchTrail } from "./foodWaferDisplay";
+import type { ReducedFoodPreview } from "./reducedFoodPreview";
+import { createReducedFoodDisplay, reducedFoodColors, reducedFoodFootprintColors } from "./reducedFoodDisplay";
+import "./foodWaferDisplay.css";
+import "./reducedFoodDisplay.css";
 
 export type WearMesh = {
   positions: Float32Array;
@@ -56,7 +65,7 @@ export type WearMesh = {
 };
 
 export type WearView = "perspective" | "front" | "side" | "top";
-export type WearShading = "relief" | "studio";
+export type WearShading = "basic" | "relief" | "studio";
 export type CrownArrayPreview = {
   crown: WearMesh;
   /** Local row-space transforms; no crown vertex buffers are copied while dragging. */
@@ -68,6 +77,7 @@ type ToothRow = "upper" | "lower";
 type GizmoTarget = ToothRow | "upper-crown" | "lower-crown" | "hinge";
 
 export type WearViewportProps = {
+  obscured?: boolean;
   upper: WearMesh | null;
   lower: WearMesh | null;
   upperOffsetY: number;
@@ -99,7 +109,7 @@ export type WearViewportProps = {
   hingePreviewAngle?: number;
   /** Prepared lower surfaces already contain this rotation. Apply it to the unworn ghost and radius guide. */
   lowerHingeAngle?: number;
-  /** Preview the unworn lower row at this absolute angle from its configured pose. */
+  /** Display the current lower row at this absolute angle from its configured pose. */
   hingeMotionPreviewAngle?: number;
   /** Source geometry does not contain the automatic opening baked into prepared wear surfaces. */
   originalUpperOffsetY?: number;
@@ -114,6 +124,11 @@ export type WearViewportProps = {
   shading: WearShading;
   lightAngle: number;
   cavityStrength: number;
+  ambientOcclusion?: boolean;
+  biteContactMap?: BiteContactMap | null;
+  biteContactMetric?: BiteContactMetric;
+  biteContactMaximum?: number;
+  onBiteContactPick?: (pick: BiteContactSelection | null) => void;
   vegetationBand?: { direction: VegetationDirection; centerY: number; thickness: number; bendReach: number; visible: boolean };
   vegetationTrace?: VegetationTrace | null;
   /** Plant-bundle diameter in model units; zero retains the thin-line preview. */
@@ -121,6 +136,15 @@ export type WearViewportProps = {
   showVegetationPaths?: boolean;
   showSlidingContacts?: boolean;
   vegetationXray?: boolean;
+  waferPreview?: FoodWaferPreview | null;
+  waferPreviewTravel?: number;
+  waferPreviewPhase?: "closing" | "opening";
+  onWaferSeek?: (progress: number) => void;
+  reducedFoodPreview?: ReducedFoodPreview | null;
+  reducedFoodFrame?: number;
+  showFoodBundle?: boolean;
+  showFoodStrips?: boolean;
+  foodXray?: boolean;
 };
 
 type SurfaceName = "upper" | "lower" | "originalUpper" | "originalLower" | "upperBase" | "lowerBase" | "originalUpperBase" | "originalLowerBase";
@@ -145,11 +169,14 @@ type ViewportState = {
   axes: AxesHelper;
   toothAxisGuide: ToothAxisGuide;
   surfaces: Partial<Record<SurfaceName, Surface>>;
+  contactTiles: Partial<Record<ToothRow, ReturnType<typeof makeBiteContactTiles>>>;
   geometryCache: Map<WearMesh, { geometry: BufferGeometry; uses: number }>;
+  wafer?: ReturnType<typeof createWaferDisplay>;
+  reducedFood?: ReturnType<typeof createReducedFoodDisplay>;
   fitted: boolean;
   dirty: boolean;
   composer: EffectComposer;
-  ao: GTAOPass;
+  ao: WearAmbientOcclusion;
   hemisphere: HemisphereLight;
   key: DirectionalLight;
   fill: DirectionalLight;
@@ -168,23 +195,33 @@ const SURFACES: SurfaceName[] = ["upper", "lower", "originalUpper", "originalLow
 
 /** Ghosts should not cast artificial cavity shading over the remaining solid. */
 class WearAmbientOcclusion extends GTAOPass {
+  private resolutionScale = 0.5;
+  private fullWidth = 1;
+  private fullHeight = 1;
+
+  override setSize(width: number, height: number) {
+    this.fullWidth = width;
+    this.fullHeight = height;
+    super.setSize(Math.max(1, Math.ceil(width * this.resolutionScale)), Math.max(1, Math.ceil(height * this.resolutionScale)));
+  }
+
+  setResolutionScale(scale: number) {
+    if (scale === this.resolutionScale) return;
+    this.resolutionScale = scale;
+    this.setSize(this.fullWidth, this.fullHeight);
+  }
+
   override overrideVisibility() {
     super.overrideVisibility();
     this.scene.traverse(object => { if (object.userData.excludeFromWearAO) object.visible = false; });
   }
 }
 
-/** Preview swaps to the unworn sources, leaving prepared surfaces available when the preview ends. */
-function motionPreviewProps(props: WearViewportProps): WearViewportProps {
+/** Scrubbing locks setup tools and keeps the displayed surfaces and overlays. */
+export function motionPreviewProps(props: WearViewportProps): WearViewportProps {
   if (props.hingeMotionPreviewAngle === undefined || !props.hinge) return props;
   return {
     ...props,
-    upper: props.originalUpper ?? props.upper,
-    lower: props.originalLower ?? props.lower,
-    upperPoseBaked: false, lowerPoseBaked: false,
-    upperOffsetY: 0, originalUpperOffsetY: 0, lowerOffsetY: 0,
-    lowerHingeAngle: props.hingeMotionPreviewAngle,
-    showOriginal: false,
     upperPoseEditable: false, lowerPoseEditable: false, hingeEditable: false,
     crownEdit: undefined, toothAxes: undefined, onCrownSelect: undefined,
   };
@@ -196,6 +233,50 @@ export function WearViewport(input: WearViewportProps) {
   const stateRef = useRef<ViewportState>();
   const propsRef = useRef(props);
   const [graphicsError, setGraphicsError] = useState<string>();
+  const [waferXray, setWaferXray] = useState(true);
+  const [waferPick, setWaferPick] = useState<{ preview: FoodWaferPreview; index: number } | null>(null);
+  const [waferFocus, setWaferFocus] = useState<{ preview: FoodWaferPreview; fitKey: number; view: WearView; tooth?: number } | null>(null);
+  const [inspectOnLaunch] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("inspectUpperTips") === "1");
+  const openTipOnLoad = useRef(inspectOnLaunch);
+  const wafer = props.waferPreview;
+  const foodPreview = props.reducedFoodPreview;
+  const focused = !!wafer && waferFocus?.preview === wafer && waferFocus.fitKey === props.fitKey && waferFocus.view === props.view;
+  const tip = focused && waferFocus.tooth !== undefined ? wafer.upperTips?.[waferFocus.tooth] : undefined;
+  function focusUpperTip(tooth: number) {
+    const example = wafer?.upperTips?.[tooth];
+    if (!example || !wafer) return;
+    setWaferFocus({ preview: wafer, fitKey: props.fitKey, view: props.view, tooth });
+    if (example.patchIndex !== null && wafer.peakClosure > 0) props.onWaferSeek?.(example.closure / (2 * wafer.peakClosure));
+  }
+  function firstUpperTip() {
+    const tips = wafer?.upperTips ?? [];
+    let best = 0;
+    for (let i = 1; i < tips.length; i++) if (tips[i].loadedPaths > tips[best].loadedPaths) best = i;
+    return best;
+  }
+  const defaultWaferSite = useMemo(() => wafer ? chooseWaferSample(
+    sampleFoodWaferPreview(wafer, wafer.peakClosure),
+    sampleFoodWaferPreview(wafer, wafer.peakClosure / 2),
+  ) : 0, [wafer]);
+  const waferSites = useMemo(() => wafer ? sampleFoodWaferPreview(wafer,
+    props.waferPreviewTravel ?? 0, props.waferPreviewPhase) : [], [wafer, props.waferPreviewTravel, props.waferPreviewPhase]);
+  const waferCounts = useMemo(() => {
+    const counts = { carried: 0, loaded: 0, torn: 0 };
+    for (const site of waferSites) counts[site.status]++;
+    return counts;
+  }, [waferSites]);
+  const finalWaferSlip = useMemo(() => wafer ? sampleFoodWaferPreview(wafer, 0, "opening").map(
+    site => Math.max(site.upperSlipMm, site.lowerSlipMm)) : [], [wafer]);
+  const selectedWaferSite = tip ? tip.patchIndex ?? -1 : waferPick && waferPick.preview === wafer ? waferPick.index : defaultWaferSite;
+  const selectedWafer = waferSites[selectedWaferSite];
+  const slipScale = finalWaferSlip[selectedWaferSite] || 1;
+  const waferTrail = useMemo(() => focused && wafer ? waferPatchTrail(wafer, selectedWaferSite) : null, [focused, wafer, selectedWaferSite]);
+  const waferContactSites = useMemo(() => {
+    if (!wafer) return [];
+    const atPeak = sampleFoodWaferPreview(wafer, wafer.peakClosure);
+    return wafer.patches.flatMap((patch, i) => atPeak[i].pressure > 0 ||
+      patch.knots.some(k => k.closure <= wafer.peakClosure && k.pressure > 0) ? [i] : []);
+  }, [wafer]);
   propsRef.current = props;
 
   useEffect(() => {
@@ -292,10 +373,10 @@ export function WearViewport(input: WearViewportProps) {
     key.shadow.bias = -0.00004;
     const fill = new DirectionalLight("#a0d3e5", 1.5);
     fill.position.set(-5, 1, -3);
-    scene.add(fill);
+    scene.add(fill, fill.target);
     const rim = new DirectionalLight("#ffffff", 1.4);
     rim.position.set(1, -3, -5);
-    scene.add(rim);
+    scene.add(rim, rim.target);
 
     const grid = new GridHelper(1, 20, "#3b4f60", "#243440");
     const gridMaterials = Array.isArray(grid.material) ? grid.material : [grid.material];
@@ -366,7 +447,7 @@ export function WearViewport(input: WearViewportProps) {
       scene, camera, controls, renderer, grid, axes, toothAxisGuide,
       upperGizmo: { controls: upperTransform, pivot: upperPivot, scene: gizmoScene, pointerId: null, target: "upper" },
       hingeGuide: { group: hingeGroup, arrows: hingeArrows, center: hingeCenter, radius, dimensions },
-      surfaces: {}, geometryCache: new Map(), fitted: false, dirty: true,
+      surfaces: {}, contactTiles: {}, geometryCache: new Map(), fitted: false, dirty: true,
       composer, ao, hemisphere, key, fill, rim, modelRadius: 1, lightDirection: new Vector3(),
       vegetationGuide: { group: vegetationGroup, box: vegetationBox, outline: vegetationOutline, bendOutline: vegetationBendOutline, arrows: vegetationArrows },
       vegetationTrace: { paths: vegetationPaths, contacts: slidingContacts },
@@ -442,7 +523,40 @@ export function WearViewport(input: WearViewportProps) {
       const start = pointerStart;
       pointerStart = undefined;
       const current = propsRef.current;
-      if (!start || start.gizmo || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4 || !current.onCrownSelect) return;
+      if (!start || start.gizmo || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      crownRaycaster.setFromCamera(new Vector2((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1), camera);
+      if (state.wafer && current.waferPreview && !current.biteContactMap) {
+        const { body, upper, lower, bodySites, upperSites, lowerSites } = state.wafer;
+        const hit = crownRaycaster.intersectObjects([body, upper, lower], false)[0];
+        if (hit?.instanceId !== undefined) {
+          const solids = [state.surfaces.upper?.mesh, state.surfaces.lower?.mesh].filter(
+            (mesh): mesh is Surface["mesh"] => !!mesh?.visible);
+          const front = body.material.depthTest ? crownRaycaster.intersectObjects(solids, false)[0] : null;
+          if (!front || hit.distance <= front.distance + 1e-5) {
+            const indices = hit.object === upper ? upperSites : hit.object === lower ? lowerSites : bodySites;
+            setWaferPick({ preview: current.waferPreview, index: indices[hit.instanceId] });
+            return;
+          }
+        }
+      }
+      if (current.biteContactMap && current.onBiteContactPick) {
+        const rows = (["upper", "lower"] as const).filter(row => state.surfaces[row]?.mesh.visible);
+        const tiles = rows.flatMap(row => state.contactTiles[row] ? [state.contactTiles[row]!.mesh] : []);
+        const hit = crownRaycaster.intersectObjects(tiles, false)[0];
+        let pick: BiteContactSelection | null = null;
+        if (hit && hit.faceIndex != null) {
+          const solids = rows.map(row => state.surfaces[row]!.mesh);
+          const front = crownRaycaster.intersectObjects(solids, false)[0];
+          const row = rows.find(row => state.contactTiles[row]?.mesh === hit.object);
+          if (row && (!front || hit.distance <= front.distance + 1e-5)) {
+            pick = { row, index: state.contactTiles[row]!.patchAtTriangle[hit.faceIndex] };
+          }
+        }
+        current.onBiteContactPick(pick);
+        return;
+      }
+      if (!current.onCrownSelect) return;
       const candidates = (["upper", "lower"] as const).flatMap(row => {
         const surface = state.surfaces[row];
         const editable = row === "upper" ? current.upperPoseEditable : current.lowerPoseEditable;
@@ -450,8 +564,6 @@ export function WearViewport(input: WearViewportProps) {
         return editable && !baked && surface?.mesh.visible && surface.mesh instanceof InstancedMesh ? [surface.mesh] : [];
       });
       if (!candidates.length) return;
-      const rect = renderer.domElement.getBoundingClientRect();
-      crownRaycaster.setFromCamera(new Vector2((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1), camera);
       const hit = crownRaycaster.intersectObjects(candidates, false)[0];
       if (hit?.instanceId !== undefined) current.onCrownSelect(hit.object === state.surfaces.upper?.mesh ? "upper" : "lower", hit.instanceId);
     };
@@ -487,11 +599,12 @@ export function WearViewport(input: WearViewportProps) {
     let frame = 0;
     const animate = () => {
       frame = window.requestAnimationFrame(animate);
+      if (propsRef.current.obscured) return;
       controls.update();
       // Keep the GPU idle when the scene is unchanged, including with million-triangle sources.
       if (state.dirty) {
         updateLighting(state, propsRef.current);
-        if (propsRef.current.shading === "relief") composer.render();
+        if (state.ao.enabled) composer.render();
         else renderer.render(scene, camera);
         syncToothAxes(state, propsRef.current);
         if (gizmoHelper.visible || toothAxisGuide.group.visible) {
@@ -544,6 +657,10 @@ export function WearViewport(input: WearViewportProps) {
       dimensions.geometry.dispose(); dimensions.material.dispose();
       for (const overlay of [vegetationPaths, slidingContacts]) { overlay.geometry.dispose(); overlay.material.dispose(); }
       disposeBundleSleeves(state);
+      state.wafer?.dispose();
+      delete state.wafer;
+      state.reducedFood?.dispose();
+      delete state.reducedFood;
       scene.clear();
       key.shadow.dispose();
       ao.dispose();
@@ -562,6 +679,106 @@ export function WearViewport(input: WearViewportProps) {
 
   useEffect(() => {
     const state = stateRef.current;
+    setWaferPick(current => current?.preview === wafer ? current : null);
+    setWaferFocus(current => current?.preview === wafer ? current : null);
+    if (!state || !wafer || (!wafer.patches.length && !wafer.upperTips?.length)) return;
+    const display = createWaferDisplay(wafer.patches.length);
+    state.wafer = display;
+    state.scene.add(display.group);
+    if (openTipOnLoad.current && wafer.upperTips?.length) {
+      openTipOnLoad.current = false;
+      focusUpperTip(firstUpperTip());
+    }
+    return () => {
+      if (state.wafer !== display) return;
+      display.dispose();
+      delete state.wafer;
+      state.dirty = true;
+    };
+  }, [wafer]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state || !foodPreview) return;
+    const display = createReducedFoodDisplay(foodPreview);
+    state.reducedFood = display;
+    state.scene.add(display.group);
+    state.dirty = true;
+    return () => {
+      if (state.reducedFood !== display) return;
+      display.dispose();
+      delete state.reducedFood;
+      state.dirty = true;
+    };
+  }, [foodPreview]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state?.reducedFood || !foodPreview?.frames.length) return;
+    const index = Math.max(0, Math.min(foodPreview.frames.length - 1, Math.round(props.reducedFoodFrame ?? 0)));
+    state.reducedFood.update(foodPreview.frames[index], props.showFoodBundle ?? true,
+      props.showFoodStrips ?? true, props.foodXray ?? false);
+    state.dirty = true;
+  }, [foodPreview, props.reducedFoodFrame, props.showFoodBundle, props.showFoodStrips, props.foodXray]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state?.wafer || !wafer) return;
+    state.wafer.setTrail(waferTrail, wafer.spacing);
+    if (waferTrail || tip) {
+      const bounds = new Box3();
+      if (waferTrail) {
+        bounds.setFromBufferAttribute(new BufferAttribute(waferTrail.top, 3));
+        bounds.union(new Box3().setFromBufferAttribute(new BufferAttribute(waferTrail.lower, 3)));
+      }
+      if (tip) {
+        bounds.expandByPoint(new Vector3(...tip.apex));
+        bounds.union(new Box3().setFromBufferAttribute(new BufferAttribute(tip.boundary, 3)));
+      }
+      const center = bounds.getCenter(new Vector3());
+      const radius = Math.max(9, 12 * wafer.spacing, bounds.getSize(new Vector3()).length() * .7);
+      const fov = state.camera.fov * Math.PI / 180;
+      const halfFov = Math.min(fov / 2, Math.atan(Math.tan(fov / 2) * state.camera.aspect));
+      const distance = radius / Math.sin(halfFov);
+      const direction = state.camera.position.clone().sub(state.controls.target).normalize();
+      state.camera.position.copy(center).addScaledVector(direction, distance);
+      state.controls.target.copy(center);
+      state.controls.minDistance = Math.min(state.controls.minDistance, radius * .02);
+      state.controls.update();
+    }
+    state.dirty = true;
+  }, [wafer, waferTrail, tip]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state || !tip || !props.showUpper) return;
+    const color = "#e296ff";
+    const outline = new LineSegments(new BufferGeometry().setAttribute("position", new BufferAttribute(tip.boundary, 3)),
+      new LineBasicMaterial({ color, toneMapped: false, depthTest: !waferXray, depthWrite: false }));
+    const apex = new Mesh(new SphereGeometry(.16, 12, 8),
+      new MeshBasicMaterial({ color, toneMapped: false, depthTest: !waferXray, depthWrite: false }));
+    apex.position.set(...tip.apex);
+    for (const marker of [outline, apex]) {
+      marker.renderOrder = 9;
+      marker.userData.excludeFromWearAO = true;
+      state.scene.add(marker);
+    }
+    state.dirty = true;
+    return () => {
+      for (const marker of [outline, apex]) { marker.removeFromParent(); marker.geometry.dispose(); marker.material.dispose(); }
+      state.dirty = true;
+    };
+  }, [tip, waferXray, props.showUpper]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state?.wafer || !wafer) return;
+    state.wafer.update(waferSites, wafer.spacing, selectedWaferSite, waferXray, props.showUpper, props.showLower, focused);
+    state.dirty = true;
+  }, [wafer, waferSites, selectedWaferSite, waferXray, props.showUpper, props.showLower, focused]);
+
+  useEffect(() => {
+    const state = stateRef.current;
     if (!state) return;
     syncSourceSurfaces(state, props);
     syncVisibilityAndPose(state, propsRef.current);
@@ -574,13 +791,45 @@ export function WearViewport(input: WearViewportProps) {
 
   useEffect(() => {
     const state = stateRef.current;
+    const map = props.biteContactMap, metric = props.biteContactMetric;
+    if (!state || !map || !metric) return;
+    const cleanup: (() => void)[] = [];
+    for (const row of ["upper", "lower"] as const) {
+      const body = state.surfaces[row]?.mesh;
+      if (!body) continue;
+      const tiles = makeBiteContactTiles(map[row], metric, props.biteContactMaximum ?? 0);
+      // The prepared jaw mesh owns this overlay, so hide/show and motion preview
+      // apply exactly the same rigid pose to a patch and its supporting tooth.
+      body.add(tiles.mesh);
+      state.contactTiles[row] = tiles;
+      const material = body.material;
+      const oldColor = material.color.clone(), oldVertexColors = material.vertexColors;
+      material.color.set("#b5b6af");
+      material.vertexColors = false;
+      material.needsUpdate = true;
+      cleanup.push(() => {
+        tiles.mesh.removeFromParent();
+        tiles.mesh.geometry.dispose();
+        tiles.mesh.material.dispose();
+        material.color.copy(oldColor);
+        material.vertexColors = oldVertexColors;
+        material.needsUpdate = true;
+        delete state.contactTiles[row];
+      });
+    }
+    state.dirty = true;
+    return () => { for (const dispose of cleanup) dispose(); state.dirty = true; };
+  }, [props.biteContactMap, props.biteContactMetric, props.biteContactMaximum, props.upper, props.lower]);
+
+  useEffect(() => {
+    const state = stateRef.current;
     if (!state) return;
     syncVisibilityAndPose(state, props);
     syncUpperPoseGizmo(state, props);
     syncHingeGuide(state, props);
     syncVegetationGuide(state, props);
     state.dirty = true;
-  }, [props.upperOffsetY, props.originalUpperOffsetY, props.lowerOffsetY, props.upperPose, props.upperPivot, props.upperPoseBaked, props.lowerPose, props.lowerPivot, props.lowerPoseBaked, props.showUpper, props.showLower, props.showOriginal, props.hinge, props.hingePreviewAngle, props.lowerHingeAngle]);
+  }, [props.upperOffsetY, props.originalUpperOffsetY, props.lowerOffsetY, props.upperPose, props.upperPivot, props.upperPoseBaked, props.lowerPose, props.lowerPivot, props.lowerPoseBaked, props.showUpper, props.showLower, props.showOriginal, props.hinge, props.hingePreviewAngle, props.lowerHingeAngle, props.hingeMotionPreviewAngle]);
 
   useEffect(() => {
     const state = stateRef.current;
@@ -642,11 +891,102 @@ export function WearViewport(input: WearViewportProps) {
   useEffect(() => {
     const state = stateRef.current;
     if (state) state.dirty = true;
-  }, [props.shading, props.lightAngle, props.cavityStrength]);
+  }, [props.shading, props.lightAngle, props.cavityStrength, props.ambientOcclusion]);
 
   return (
     <div className="wear-viewport" style={{ position: "absolute", inset: 0, overflow: "hidden", background: "#111a23" }}>
       <div ref={containerRef} style={{ position: "absolute", inset: 0 }} />
+      {foodPreview && !graphicsError && (props.showFoodBundle !== false || (foodPreview.foodLaw !== "effective" && props.showFoodStrips !== false)) &&
+        <aside className="wear-food-bundle-key" aria-label="Leaf bundle visualization legend">
+          <strong>{foodPreview.foodLaw === "effective" ? "Effective food contact support" : "Leaf bundle and tensile strips"}</strong>
+          <div className="wear-food-bundle-colors">
+            <span><i style={{ borderColor: reducedFoodColors.unloaded }} />Unloaded</span>
+            <span><i style={{ borderColor: reducedFoodColors.loaded }} />Loaded</span>
+            <span><i style={{ borderColor: reducedFoodColors.damaged }} />Damaged</span>
+            {foodPreview.foodLaw !== "effective" && <span><i style={{ borderColor: reducedFoodColors.broken }} />Broken ×</span>}
+          </div>
+          <details>
+            <summary>Reading this view</summary>
+            {props.showFoodBundle !== false && <>
+              <div className="wear-food-bundle-colors">{reducedFoodFootprintColors.map((color, index) =>
+                <span key={color}><i style={{borderColor: color}}/>Leaf {index + 1} outline</span>)}</div>
+              <p>Colored outlines show the three initial leaf footprints. {foodPreview.foodLaw === "effective" ? "Discs show local food thickness and remaining load-bearing support. Released support disappears from this view; fragments are not tracked." : "Discs show sampled food thickness and remaining coverage."}</p>
+            </>}
+            {foodPreview.foodLaw !== "effective" && props.showFoodStrips !== false && <p>Lines follow food routes between neighboring pinch sites and any local support. Routes blocked by tooth material are hidden, even in x-ray. Broken connections have a gap and cross.</p>}
+            <p className="wear-food-bundle-note">Solver samples · {foodPreview.sampledSites.toLocaleString()} of {foodPreview.totalSites.toLocaleString()} food sites{foodPreview.foodLaw !== "effective" && <> · up to {foodPreview.sampledStrips.toLocaleString()} line segments{foodPreview.totalBridges ? ` in up to ${foodPreview.sampledBridges?.toLocaleString() ?? 0} of ${foodPreview.totalBridges.toLocaleString()} neighboring routes plus local strips` : ""}</>}. Disc widths are enlarged for visibility. {foodPreview.foodLaw === "effective" ? "Positions show local contact support, not whole-bundle movement." : "Positions follow the model’s approximate food motion."}</p>
+          </details>
+        </aside>}
+      {wafer && !graphicsError && <aside className="wear-wafer-key" aria-label="Food wafer preview">
+        <div className="wear-wafer-key-head"><strong>{tip ? "Upper tip contact" : focused ? `Food patch ${selectedWaferSite + 1}` : "Sampled wafer patches"}</strong>
+          <label><input type="checkbox" checked={waferXray} onChange={e => setWaferXray(e.target.checked)} /> See through teeth</label>
+        </div>
+        {tip && wafer.upperTips && <div className="wear-wafer-tip">
+          <label>Upper crown <select aria-label="Upper crown to inspect" value={waferFocus?.tooth}
+            onChange={event => focusUpperTip(Number(event.target.value))}>
+            {wafer.upperTips.map((_, i) => <option key={i} value={i}>{i + 1}</option>)}
+          </select></label>
+          <p><span className="wafer-tip-key" /> Original apex and 1 mm cap boundary</p>
+          <p>{tip.loadedPaths ? `${tip.loadedPaths} food ${tip.loadedPaths === 1 ? "path loaded" : "paths loaded"} this cap during closure.` : "No loaded food path entered this cap during closure."}</p>
+          {tip.loadedPaths > 0
+            ? <p>Highest cap pressure <strong>{tip.pressure.toFixed(3)} MPa</strong>. This patch slid <strong>{tip.slideInCap.toFixed(3)} mm</strong> inside the cap during closure.</p>
+            : <p>{tip.distanceToApex === null ? "No upper surface carried food pressure during this bite."
+              : `Nearest loaded contact anywhere on the upper row was ${tip.distanceToApex.toFixed(2)} mm from this apex.`}</p>}
+          <div className="wear-wafer-focus">
+            {tip.patchIndex !== null && <button type="button" onClick={() => focusUpperTip(waferFocus!.tooth!)}>
+              {tip.loadedPaths ? "Show peak tip pressure" : "Show nearest contact"}
+            </button>}
+            <button type="button" onClick={() => { setWaferFocus(null); if (stateRef.current) frameCamera(stateRef.current, props.view, props.hinge); }}>
+              Show full row
+            </button>
+          </div>
+        </div>}
+        {!tip && !!wafer.upperTips?.length && <div className="wear-wafer-focus">
+          <button type="button" onClick={() => focusUpperTip(firstUpperTip())}>Inspect upper tips</button>
+        </div>}
+        {selectedWafer ? <>
+          {!tip &&
+          <div className="wear-wafer-focus">
+            <button type="button" onClick={() => {
+              if (focused) {
+                setWaferFocus(null);
+                if (stateRef.current) frameCamera(stateRef.current, props.view, props.hinge);
+              } else setWaferFocus({ preview: wafer, fitKey: props.fitKey, view: props.view });
+            }}>{focused ? "Show full row" : "Focus on patch"}</button>
+            {focused && waferContactSites.length > 1 && <button type="button" onClick={() => {
+              const next = waferContactSites.find(i => i > selectedWaferSite) ?? waferContactSites[0];
+              setWaferPick({ preview: wafer, index: next });
+            }}>Next contact</button>}
+            {focused && <span>{selectedWafer.status === "carried" && wafer.motion === "shared" ? "unloaded" : selectedWafer.status}</span>}
+          </div>}
+          {!focused && <div className="wear-wafer-symbols">
+            <span><i className="wafer-free" />{wafer.motion === "lower-carried" ? "Carried" : "Unloaded"} {waferCounts.carried}</span>
+            <span><i className="wafer-loaded" />Loaded {waferCounts.loaded}</span><span><b className="wafer-torn">×</b>Torn {waferCounts.torn}</span>
+          </div>}
+          <div className="wear-wafer-symbols wear-wafer-contacts">
+            <span><i className="wafer-upper" />{wafer.motion === "lower-carried" ? "Upper contact" : "Upper support"}</span><span><i className="wafer-lower" />Loaded food underside</span>
+          </div>
+          {focused && <div className="wear-wafer-symbols" aria-label="Paths during closure">
+            <span><i className="wafer-top-path" />Food top path</span><span><i className="wafer-lower-path" />Food underside path</span>
+          </div>}
+          <details><summary>{tip ? "Inspect this food patch" : "Inspect a sampled patch"}</summary>
+            <div className="wear-wafer-site">
+              <label>Patch <input type="number" aria-label="Inspected wafer patch" disabled={!!tip} value={selectedWaferSite + 1} min={1} max={waferSites.length}
+                onChange={e => { const index = e.currentTarget.valueAsNumber - 1;
+                  if (Number.isInteger(index) && index >= 0 && index < waferSites.length) setWaferPick({ preview: wafer, index }); }} /> of {waferSites.length}</label>
+              <strong>{selectedWafer.status === "carried" && wafer.motion === "shared" ? "unloaded" : selectedWafer.status}</strong>
+            </div>
+            <p>Food pressure <strong>{selectedWafer.pressure > 0 && selectedWafer.pressure < .001 ? "<0.001" : selectedWafer.pressure.toFixed(3)} MPa</strong></p>
+            <p>{tip ? "Sliding along this patch’s full path" : "Accumulated sliding distance"}</p>
+            <div className="wear-wafer-slip" aria-label="Accumulated sliding distance">
+              <span>Upper</span><i aria-hidden="true"><b style={{ width: `${Math.min(100, 100 * selectedWafer.upperSlipMm / slipScale)}%` }} /></i>
+              <span>{selectedWafer.upperSlipMm.toFixed(3)} mm</span>
+              <span>Lower</span><i aria-hidden="true"><b style={{ width: `${Math.min(100, 100 * selectedWafer.lowerSlipMm / slipScale)}%` }} /></i>
+              <span>{selectedWafer.lowerSlipMm.toFixed(3)} mm</span>
+            </div>
+            <p className="wear-wafer-note">{!tip && "Select a patch in the view or enter its number. "}The white marker follows the patch. Widths are enlarged for visibility. Crosses mark tear locations.</p>
+          </details>
+        </> : !tip && <p>No supported wafer patches in this bite.</p>}
+      </aside>}
       {graphicsError && (
         <div role="alert" style={{ position: "absolute", inset: 24, display: "grid", placeItems: "center", color: "#eddbb8", textAlign: "center", pointerEvents: "none" }}>
           {graphicsError}
@@ -920,17 +1260,22 @@ function syncToothAxes(state: ViewportState, props: WearViewportProps) {
   updateToothAxisGuide(guide, reference, world, center);
 }
 
+function hingeRotation(hinge: WearViewportProps["hinge"], degrees?: number) {
+  if (!hinge || !degrees || !Number.isFinite(degrees)) return undefined;
+  const [x, y, z] = hinge.origin;
+  return new Matrix4().makeTranslation(x, y, z)
+    .multiply(new Matrix4().makeRotationAxis(new Vector3(...hinge.axis).normalize(), degrees * Math.PI / 180))
+    .multiply(new Matrix4().makeTranslation(-x, -y, -z));
+}
+
 function syncVisibilityAndPose(state: ViewportState, props: WearViewportProps) {
   const upperSetupMatrix = getRowSetupMatrix(state, props, "upper");
   const lowerSetupMatrix = getRowSetupMatrix(state, props, "lower");
-  const previewMatrix = new Matrix4();
-  const angle = props.lowerHingeAngle ?? props.hingePreviewAngle;
-  if (props.hinge && angle && Number.isFinite(angle)) {
-    const origin = new Vector3(...props.hinge.origin);
-    previewMatrix.makeTranslation(origin.x, origin.y, origin.z)
-      .multiply(new Matrix4().makeRotationAxis(new Vector3(...props.hinge.axis).normalize(), angle * Math.PI / 180))
-      .multiply(new Matrix4().makeTranslation(-origin.x, -origin.y, -origin.z));
-  }
+  const angles = lowerHingeDisplayAngles(props.lowerHingeAngle, props.hingeMotionPreviewAngle);
+  const rawLowerRotation = hingeRotation(props.hinge, angles.absolute);
+  const bakedLowerRotation = hingeRotation(props.hinge, angles.bakedDelta);
+  // The separate cyclic solver has its own upper-row opening preview.
+  const upperRotation = hingeRotation(props.hinge, props.hingePreviewAngle);
   for (const name of SURFACES) {
     const surface = state.surfaces[name];
     if (!surface) continue;
@@ -946,12 +1291,11 @@ function syncVisibilityAndPose(state: ViewportState, props: WearViewportProps) {
     if (original || !(upper ? props.upperPoseBaked : props.lowerPoseBaked)) mesh.matrix.copy(upper ? upperSetupMatrix : lowerSetupMatrix);
     else mesh.matrix.identity();
     mesh.matrix.elements[13] += offsetY;
-    // The raw lower crown and base rotate together in world space after setup.
-    // A prepared lower mesh already includes this rotation in its vertices.
-    const rotatesWithHinge = props.lowerHingeAngle === undefined
-      ? upper
-      : !upper && (original || !props.lowerPoseBaked);
-    if (rotatesWithHinge) mesh.matrix.premultiply(previewMatrix);
+    // The worker already rotated the prepared lower. Its unworn overlay still
+    // needs the full absolute rotation after applying the original setup.
+    const lowerRotation = original || !props.lowerPoseBaked ? rawLowerRotation : bakedLowerRotation;
+    const rotation = upper ? upperRotation : lowerRotation;
+    if (rotation) mesh.matrix.premultiply(rotation);
     mesh.updateMatrixWorld(true);
     surface.mesh.visible = (upper ? props.showUpper : props.showLower) && (!original || props.showOriginal);
   }
@@ -974,7 +1318,8 @@ function syncHingeGuide(state: ViewportState, props: WearViewportProps) {
   guide.dimensions.visible = false;
   if (props.hinge.rearPoint) {
     const reference = new Vector3(...props.hinge.rearPoint).sub(guide.group.position);
-    const angle = (props.lowerHingeAngle ?? 0) * Math.PI / 180;
+    const { absolute } = lowerHingeDisplayAngles(props.lowerHingeAngle, props.hingeMotionPreviewAngle);
+    const angle = absolute * Math.PI / 180;
     // These two setup dimensions stay fixed while the gold radius follows the jaw.
     guide.dimensions.visible = reference.y !== 0 || angle !== 0;
     if (guide.dimensions.visible) {
@@ -997,19 +1342,40 @@ function syncHingeGuide(state: ViewportState, props: WearViewportProps) {
 }
 
 function updateLighting(state: ViewportState, props: WearViewportProps) {
-  const relief = props.shading === "relief";
-  state.renderer.toneMappingExposure = relief ? 0.95 : 1.12;
+  const relief = props.shading === "relief", basic = props.shading === "basic";
+  state.renderer.toneMappingExposure = relief ? 0.95 : basic ? 1 : 1.12;
   state.renderer.shadowMap.enabled = relief;
   state.renderer.shadowMap.needsUpdate = relief;
-  state.hemisphere.intensity = relief ? 0.38 : 2.3;
-  state.key.intensity = relief ? 3.1 : 2.8;
-  state.fill.intensity = relief ? 0.18 : 1.5;
-  state.rim.intensity = relief ? 0.35 : 1.4;
-  state.ao.enabled = relief && props.cavityStrength > 0;
+  // A neutral ambient floor plus camera-relative diffuse lights reveals convex
+  // slopes as well as cavities. No cast shadows or user light-angle tuning.
+  state.hemisphere.color.set(basic ? "#ffffff" : "#dceafb");
+  state.hemisphere.groundColor.set(basic ? "#ffffff" : "#34404a");
+  state.hemisphere.intensity = basic ? 0.6 : relief ? 0.38 : 2.3;
+  state.key.color.set(basic ? "#ffffff" : "#fff0db");
+  state.fill.color.set(basic ? "#ffffff" : "#a0d3e5");
+  state.key.intensity = basic ? 3 : relief ? 3.1 : 2.8;
+  state.fill.intensity = basic ? 0.45 : relief ? 0.18 : 1.5;
+  state.rim.intensity = basic ? 0.35 : relief ? 0.35 : 1.4;
+  state.ao.enabled = (basic || relief) && props.ambientOcclusion !== false && props.cavityStrength > 0;
+  // Only AO's buffers are reduced; tooth silhouettes and colors stay full size.
+  state.ao.setResolutionScale(basic ? 0.5 : 1);
   // GTAO's blend is a linear mix: values above one can produce negative RGB.
   // Use its AO exponent for the stronger half of the contrast control instead.
   state.ao.blendIntensity = Math.min(1, props.cavityStrength);
   state.ao.updateGtaoMaterial({ scale: Math.max(1, props.cavityStrength) });
+  if (basic) {
+    const aim = (light: DirectionalLight, x: number, y: number, z: number) => {
+      state.lightDirection.set(x, y, z).normalize().applyQuaternion(state.camera.quaternion);
+      light.position.copy(state.controls.target).addScaledVector(state.lightDirection, state.modelRadius * 3);
+      light.target.position.copy(state.controls.target);
+    };
+    aim(state.key, -1, 0.8, 0.55);
+    aim(state.fill, 0.85, -0.25, 0.6);
+    aim(state.rim, 0, 0.5, -1);
+  } else {
+    state.fill.position.set(-5, 1, -3); state.fill.target.position.set(0, 0, 0);
+    state.rim.position.set(1, -3, -5); state.rim.target.position.set(0, 0, 0);
+  }
   if (relief) {
     // Rotate the key around the view direction, keeping relief readable as the camera orbits.
     const angle = props.lightAngle * Math.PI / 180;
@@ -1017,7 +1383,7 @@ function updateLighting(state: ViewportState, props: WearViewportProps) {
       .normalize().applyQuaternion(state.camera.quaternion);
     state.key.position.copy(state.controls.target).addScaledVector(state.lightDirection, state.modelRadius * 3);
     state.key.target.position.copy(state.controls.target);
-  } else {
+  } else if (!basic) {
     state.key.position.set(4, 7, 6);
     state.key.target.position.set(0, 0, 0);
   }

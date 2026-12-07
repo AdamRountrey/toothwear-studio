@@ -1,19 +1,34 @@
-import { validateBiteCycleSettings, type BiteCycleSettings } from "./biteCycles";
-import type { VegetationSettings } from "./engine";
+import type { ReducedFoodMode, VegetationSettings } from "./engine";
+import type { Vec3 } from "./crownRows";
+import { normalizeBundleVariation, type ReducedBundleVariation } from "./reducedBundle";
+import { normalizeReducedFoodMaterial, normalizeReducedFoodLaw, type ReducedFoodMaterial, type ReducedFoodLaw } from "./reducedFoodMaterial";
+import {normalizeFoodContactResolution,type FoodContactResolution} from "./foodSubcells";
 import { validateContactSpread } from "./gaussianContact";
 import { validateChipThickness } from "./thinWallChipping";
-import type { WearMode } from "./protocol";
+import { validateFoodWafer, type FoodWaferSettings } from "./foodWafer";
 import type { JawMotion } from "./runControl";
+import { validateHeadOnWear, validateSlidingForceStop, type HeadOnWearSettings, type SlidingForceStop } from "./slidingWear";
 
 /** Control values, not a simulation checkpoint. Share is a fraction, not percent. */
 export interface RestoredRunSettings {
-  mode: WearMode;
+  mode: "geometric";
   spacing: number;
   unit: string;
   autoOpen: boolean;
   startingGap?: number | null;
   contactSpread: number;
   chipThickness: number;
+  slidingWear: boolean;
+  slidingBiteTarget?: number;
+  slidingForce?: SlidingForceStop;
+  headOnWear?: HeadOnWearSettings;
+  foodWafer?: FoodWaferSettings;
+  reducedFood?: ReducedFoodMode;
+  reducedFoodCenter?: Vec3;
+  reducedBundleVariation?: ReducedBundleVariation;
+  reducedFoodMaterial?: ReducedFoodMaterial;
+  reducedFoodLaw?: ReducedFoodLaw;
+  foodContactResolution?: FoodContactResolution;
   upperWearShare: number;
   increment: number;
   stopMode: "contact" | "total";
@@ -23,8 +38,6 @@ export interface RestoredRunSettings {
   targetPullDistance: number;
   pullIncrement: number;
   vegetation: VegetationSettings | null;
-  targetCycles: number;
-  cycleSettings: BiteCycleSettings;
 }
 
 type Fields = Record<string, unknown>;
@@ -73,14 +86,34 @@ export function restoreRunSettings(report: unknown, current: RestoredRunSettings
   const root = fields(report, "Run report");
   if (root.settings === undefined) return null;
   const s = fields(root.settings, "Run settings");
-  const mode = choice(s.mode ?? root.mode ?? "geometric", ["geometric", "cycles"], "simulation mode");
   if (s.mode !== undefined && root.mode !== undefined && s.mode !== root.mode) throw new Error("Conflicting simulation modes in run JSON.");
+  const mode = s.mode ?? root.mode;
+  if (mode === "cycles" || (mode == null && s.hingeOrigin !== undefined && s.hingeAxis !== undefined)) {
+    throw new Error("This file uses the retired upper-jaw hinge. To model a hinged bite, choose lower-jaw closure in Run.");
+  }
+  if (mode != null && mode !== "geometric") throw new Error("Invalid simulation mode in run settings.");
   const grid = root.grid == null ? {} : fields(root.grid, "Grid");
-  const spacing = number(s.spacing ?? grid.spacing ?? current.spacing, "grid spacing", 0, Infinity, true);
+  const foodContactResolution = normalizeFoodContactResolution(s.foodContactResolution);
+  // Settings store the BASE pitch; grid.spacing is the actual child pitch.
+  // Converting the grid fallback once prevents halving again after import.
+  const gridBaseSpacing = grid.spacing === undefined ? undefined : number(grid.spacing,"effective grid spacing",0,Infinity,true)*(foodContactResolution==="refined"?2:1);
+  const spacing = number(s.spacing ?? gridBaseSpacing ?? current.spacing, "grid spacing", 0, Infinity, true);
   const units = root.units === "native model units (unspecified)" ? "u" : root.units;
+  const force = s.slidingForce === undefined ? undefined : fields(s.slidingForce, "Sliding bite force settings");
+  if (force?.targetTorque !== undefined && force.targetForce !== undefined)
+    throw new Error("Choose one bite-force or hinge-torque target in run settings.");
+  const headOn = s.headOnWear === undefined ? undefined : fields(s.headOnWear, "Head-on pressure wear settings");
+  const wafer = s.foodWafer === undefined ? undefined : fields(s.foodWafer, "Food wafer settings");
   const next: RestoredRunSettings = {
-    ...current,
-    mode, spacing,
+    mode: "geometric", spacing, foodContactResolution,
+    reducedFood: s.reducedFood === undefined ? undefined : choice(s.reducedFood, ["bundle","dry"] as const,"leaf bundle mode"),
+    reducedFoodCenter: undefined,
+    // Earlier reports repeat the same leaf placement each bite.
+    reducedBundleVariation: normalizeBundleVariation(s.reducedBundleVariation as ReducedBundleVariation | undefined),
+    // Older files used the historical fixed material, not the current UI values.
+    reducedFoodMaterial: normalizeReducedFoodMaterial(s.reducedFoodMaterial),
+    // Historical reports used connected ribbons; never silently change their law.
+    reducedFoodLaw: normalizeReducedFoodLaw(s.reducedFoodLaw),
     unit: units === undefined ? current.unit : choice(units, ["u", "mm", "cm"], "unit label"),
     autoOpen: s.autoOpen === undefined ? current.autoOpen : boolean(s.autoOpen, "automatic opening"),
     // Missing in older reports: preserve their original preparation behavior.
@@ -88,6 +121,24 @@ export function restoreRunSettings(report: unknown, current: RestoredRunSettings
     // Older geometric reports predate these optional wear mechanisms.
     contactSpread: optionalNumber(s, "contactSpread", 0, 0),
     chipThickness: optionalNumber(s, "chipThickness", 0, 0),
+    slidingWear: s.slidingWear === undefined ? false : boolean(s.slidingWear, "tooth sliding wear"),
+    // Reports from the original sliding solver ended at peak closure.
+    slidingBiteTarget: s.slidingBiteTarget === undefined ? undefined : number(s.slidingBiteTarget, "sliding bite count", 1),
+    foodWafer: wafer && {
+      ...(wafer.motion !== undefined && { motion: choice(wafer.motion, ["shared", "lower-carried"] as const, "food wafer motion") }),
+      thickness: number(wafer.thickness, "wafer thickness", 0, Infinity, true),
+      bridgeSpan: number(wafer.bridgeSpan, "wafer bridge span", 0),
+      yieldPressure: number(wafer.yieldPressure, "wafer yield pressure", 0, Infinity, true),
+      abrasionCoefficient: number(wafer.abrasionCoefficient, "wafer abrasion coefficient", 0),
+    },
+    slidingForce: force && {
+      ...(force.targetTorque !== undefined
+        ? { targetTorque: number(force.targetTorque, "target hinge torque", 0, Infinity, true) }
+        : { targetForce: number(force.targetForce, "target bite force", 0, Infinity, true) }),
+      contactStiffness: number(force.contactStiffness, "normal contact stiffness", 0, Infinity, true),
+    },
+    headOnWear: headOn && { recessionFraction: number(headOn.recessionFraction, "head-on recession fraction", 0, 1, true),
+      ...(headOn.referencePressure !== undefined && { referencePressure: number(headOn.referencePressure, "reference contact pressure", 0, Infinity, true) }) },
     upperWearShare: optionalNumber(s, "upperWearShare", current.upperWearShare, 0, 1),
     increment: optionalNumber(s, "increment", current.increment, 0, Infinity, true),
     stopMode: s.stopMode === undefined ? current.stopMode : choice(s.stopMode, ["contact", "total"], "stop mode"),
@@ -98,36 +149,48 @@ export function restoreRunSettings(report: unknown, current: RestoredRunSettings
     targetPullDistance: s.targetPullDistance == null ? current.targetPullDistance : number(s.targetPullDistance, "targetPullDistance", 0, Infinity, true),
     pullIncrement: s.pullIncrement == null ? current.pullIncrement : number(s.pullIncrement, "pullIncrement", 0, Infinity, true),
     vegetation: s.vegetation === undefined ? null : vegetationSettings(s.vegetation),
-    targetCycles: optionalNumber(s, "targetCycles", current.targetCycles, 1),
-    cycleSettings: { ...current.cycleSettings },
   };
-  if (!Number.isInteger(next.targetCycles)) throw new Error("Stop after bites must be a positive integer.");
-  if (mode === "cycles") {
-    const cycle = next.cycleSettings;
-    for (const key of ["hingeOrigin", "hingeAxis"] as const) {
-      if (s[key] === undefined) continue;
-      const vector = s[key];
-      if (!Array.isArray(vector) || vector.length !== 3) throw new Error(`Invalid ${key} in run settings.`);
-      cycle[key] = vector.map(v => number(v, key)) as [number, number, number];
-    }
-    for (const key of ["openingAngle", "stepsPerCycle", "biteForce", "contactStiffness", "contactReach", "wearCoefficientUpper", "wearCoefficientLower"] as const)
-      cycle[key] = optionalNumber(s, key, cycle[key]);
-    validateBiteCycleSettings(cycle);
-  } else {
-    if (next.jawMotion === "hinge") {
-      const hinge = fields(s.hinge, "Geometric hinge");
-      next.hinge = {
-        distance: number(hinge.distance, "hinge distance", 0, Infinity, true),
-        offset: number(hinge.offset, "vertical hinge offset"),
-      };
-      if (next.vegetation || next.chipThickness > 0)
-        throw new Error("Hinged closure requires vegetation and thin-wall chipping to be turned off.");
-    }
-    validateContactSpread(spacing, next.contactSpread);
-    validateChipThickness(spacing, next.chipThickness);
-    if (next.chipThickness > 0 && next.vegetation) throw new Error("Thin-wall chipping cannot be combined with vegetation wear.");
-    if (next.jawMotion === "fixed" && (!next.vegetation || next.chipThickness > 0))
-      throw new Error("Fixed-jaw runs require vegetation wear and no thin-wall chipping.");
+  if (next.slidingForce) {
+    if (next.slidingBiteTarget === undefined) throw new Error("A load-based stop requires repeated sliding bites.");
+    if (next.slidingForce.targetTorque !== undefined && (next.jawMotion !== "hinge" || next.unit === "u"))
+      throw new Error("A hinge torque target requires hinged closure and known scan units (mm or cm).");
+    validateSlidingForceStop(next.slidingForce);
   }
+  if (next.slidingBiteTarget !== undefined && (!next.slidingWear || !Number.isSafeInteger(next.slidingBiteTarget)))
+    throw new Error("Repeated sliding bites require tooth sliding wear and a positive whole-number bite count.");
+  if (next.headOnWear) validateHeadOnWear(next.headOnWear, next.slidingForce);
+  if (next.foodWafer) {
+    if (next.slidingForce?.targetTorque === undefined || next.unit !== "mm")
+      throw new Error("A food wafer requires a hinge torque limit and scan units in millimeters.");
+    validateFoodWafer(next.foodWafer);
+  }
+  if (next.reducedFood) {
+    if (next.unit !== "mm" || next.jawMotion !== "hinge" || !next.slidingForce?.targetTorque ||
+        !next.slidingBiteTarget || next.upperWearShare !== .5 || next.foodWafer || next.headOnWear)
+      throw new Error("The leaf bundle comparison requires repeated hinge bites in mm, a torque target and equal wear resistance.");
+    if (s.reducedFoodCenter !== undefined) {
+      if (!Array.isArray(s.reducedFoodCenter) || s.reducedFoodCenter.length !== 3)
+        throw new Error("Food placement must contain three coordinates in millimeters.");
+      next.reducedFoodCenter = s.reducedFoodCenter.map(v => number(v,"food placement")) as Vec3;
+    }
+  }
+  if (next.foodContactResolution === "refined" && !next.reducedFood)
+    throw new Error("Refined contact sampling requires the leaf-bundle or matched dry bite model.");
+  if (next.slidingWear && (next.jawMotion === "fixed" || next.contactSpread !== 0 || next.chipThickness !== 0 || next.vegetation))
+    throw new Error("Tooth sliding wear requires geometric closure with a moving jaw, zero contact spread, zero chipping and vegetation off.");
+  if (next.jawMotion === "hinge") {
+    const hinge = fields(s.hinge, "Geometric hinge");
+    next.hinge = {
+      distance: number(hinge.distance, "hinge distance", 0, Infinity, true),
+      offset: number(hinge.offset, "vertical hinge offset"),
+    };
+    if (next.vegetation || next.chipThickness > 0)
+      throw new Error("Hinged closure requires vegetation and thin-wall chipping to be turned off.");
+  }
+  validateContactSpread(spacing, next.contactSpread);
+  validateChipThickness(spacing, next.chipThickness);
+  if (next.chipThickness > 0 && next.vegetation) throw new Error("Thin-wall chipping cannot be combined with vegetation wear.");
+  if (next.jawMotion === "fixed" && (!next.vegetation || next.chipThickness > 0))
+    throw new Error("Fixed-jaw runs require vegetation wear and no thin-wall chipping.");
   return next;
 }

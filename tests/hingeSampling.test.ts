@@ -1,6 +1,6 @@
 import { BoxGeometry } from "three";
 import { describe, expect, it } from "vitest";
-import type { WearGeometry } from "../src/wear/engine";
+import { sampleSolidColumns, solidIntervalsFromHits, type WearGeometry } from "../src/wear/engine";
 import { sampleHingeColumns } from "../src/wear/hingeSampling";
 
 function box(width: number, height: number, x: number): WearGeometry {
@@ -14,6 +14,41 @@ const grid = { nx: 1, nz: 1, originX: 10 - .500013, originZ: -.500029, spacing: 
 const sample = (mesh: WearGeometry) => sampleHingeColumns(mesh, grid, 1e-8, [0, 0, 0], 10, () => {});
 
 describe("sampling tooth solids on circular paths", () => {
+  it("captures both derivatives of the original angular cap on a slanted planar face", () => {
+    const mesh = box(2, 16, 10);
+    for (let i = 0; i < mesh.positions.length; i += 3) mesh.positions[i] += .5 * mesh.positions[i + 2];
+    // The entering and exiting intersections satisfy r cos(theta) = 9 + 0.5 z.
+    const R = 20, root = Math.sqrt(100 - 81);
+    const cap = sampleHingeColumns(mesh, grid, 1e-8, [0, 0, 0], R, () => {}, true).columns[0][0];
+    expect(cap.initialMinSlope?.[0]).toBeCloseTo(-R * 9 / (10 * root), 10);
+    expect(cap.initialMinSlope?.[1]).toBeCloseTo(R * .5 / root, 10);
+    expect(cap.initialMaxSlope?.[0]).toBeCloseTo(R * 9 / (10 * root), 10);
+    expect(cap.initialMaxSlope?.[1]).toBeCloseTo(-R * .5 / root, 10);
+    expect(sample(mesh).columns[0][0].initialMinSlope).toBeUndefined();
+  });
+
+  it("captures world X/Z slopes on an isolated straight path only when requested", () => {
+    const mesh = box(2, 3, 10);
+    for (let i = 0; i < mesh.positions.length; i += 3)
+      mesh.positions[i + 1] += 2 * (mesh.positions[i] - 10) - .5 * mesh.positions[i + 2];
+    const cap = sampleSolidColumns(mesh, grid, 1e-8, () => {}, true).columns[0][0];
+    for (const slope of [cap.initialMinSlope, cap.initialMaxSlope]) {
+      expect(slope?.[0]).toBeCloseTo(2, 10);
+      expect(slope?.[1]).toBeCloseTo(-.5, 10);
+    }
+    expect(sampleSolidColumns(mesh, grid, 1e-8, () => {}).columns[0][0].initialMinSlope).toBeUndefined();
+  });
+
+  it("retains solid bounds but discards a source slope when coincident faces disagree", () => {
+    const { columns, openColumns } = solidIntervalsFromHits([[
+      {y: 1, direction: 1, slope: [1, 0]}, {y: 1, direction: 1, slope: [0, 0]},
+      {y: 2, direction: -1, slope: [1, 0]}, {y: 2, direction: -1, slope: [1, 0]},
+    ]], 1e-8);
+    expect(openColumns).toBe(0);
+    expect(columns[0][0]).toMatchObject({ min: 1, max: 2, initialMaxSlope: [1, 0] });
+    expect(columns[0][0].initialMinSlope).toBeUndefined();
+  });
+
   it("enters and exits the same large planar face at different angles", () => {
     // Both ends of the box's x=9 face lie outside the circle.
     const { columns, openColumns } = sample(box(2, 16, 10));

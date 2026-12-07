@@ -4,6 +4,7 @@ import { advanceWear, extractWearSurface, prepareWear, type WearGeometry } from 
 import { advanceHingeWear, hingeSnapshot, hingeWorldGeometry, prepareHingeWear } from "../src/wear/hingeClosure";
 import type { Vec3 } from "../src/wear/crownRows";
 import { nextGeometricWearRequest, type GeometricRunSettings } from "../src/wear/runControl";
+import { DEFAULT_FOOD_WAFER } from "../src/wear/foodWafer";
 
 function block(x0: number, x1: number, y0: number, y1: number, z0 = -1, z1 = 1): WearGeometry {
   const mesh = new BoxGeometry(x1 - x0, y1 - y0, z1 - z0).translate((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
@@ -16,6 +17,41 @@ const lower = block(0, 20, -5, 0);
 const pitch = 0.25;
 
 describe("geometric closure about a posterior Z hinge", () => {
+  it("steps, continues, and stops repeated sliding bites by count at the reopened pose", () => {
+    const state = prepareHingeWear(block(0, 20, 0, 5), lower, { spacing: pitch, slidingWear: true }, settings, reference);
+    const open = hingeSnapshot(state);
+    const run: GeometricRunSettings = { jawMotion: "hinge", target: 3, step: .25, share: .5, pullTarget: 0, pullStep: 0, slidingBiteTarget: 1000 };
+    const bite = { completedBites: 4, requestedClosure: 3, upperShare: .5, peakClosure: 2, peakDeflection: .5, contactLimited: true,
+      closingUpperVolume: 1, closingLowerVolume: 1, openingUpperVolume: .2, openingLowerVolume: .2, stalled: false };
+    expect(nextGeometricWearRequest(open, run)).toEqual({ type: "sliding-bites", share: .5, target: 3, stopAfter: 1 });
+    const done = { ...open, slidingBites: bite };
+    expect(nextGeometricWearRequest(done, run)).toMatchObject({ stopAfter: 5 });
+    expect(nextGeometricWearRequest(done, { ...run, jawMotion: "closing" }, true)).toMatchObject({ stopAfter: 1000 });
+    expect(nextGeometricWearRequest(done, { ...run, slidingBiteTarget: 4 })).toBeNull();
+    expect(nextGeometricWearRequest(open, { ...run, slidingBiteTarget: 1.25 })).toBeNull();
+    const stalled = { ...done, slidingBites: { ...bite, stalled: true } };
+    expect(nextGeometricWearRequest(stalled, run)).toBeNull();
+    expect(nextGeometricWearRequest(stalled, { ...run, target: 4 })).toMatchObject({ stopAfter: 5, target: 4 });
+    expect(nextGeometricWearRequest(stalled, { ...run, share: .25 })).toMatchObject({ stopAfter: 5, share: .25 });
+    const slidingForce = { targetForce: 10000, contactStiffness: 1000 };
+    const forceRun = { ...run, slidingForce };
+    expect(nextGeometricWearRequest(stalled, forceRun, true)).toEqual({ type: "sliding-bites", share: .5, target: 3, stopAfter: 1000, slidingForce });
+    const forceStall = { ...done, slidingBites: { ...bite, stalled: true, slidingForce } };
+    expect(nextGeometricWearRequest(forceStall, { ...run, slidingForce: { ...slidingForce } })).toBeNull();
+    for (const changed of [{ ...slidingForce, targetForce: 5000 }, { ...slidingForce, contactStiffness: 500 }, undefined])
+      expect(nextGeometricWearRequest(forceStall, { ...run, slidingForce: changed })).toMatchObject({ stopAfter: 5 });
+    const torqueStop = { targetTorque: 160000, contactStiffness: 47.2 };
+    const soft = { ...DEFAULT_FOOD_WAFER, abrasionCoefficient: 0 };
+    const waferRun = { ...run, slidingForce: torqueStop, foodWafer: soft };
+    const waferStall = { ...stalled, slidingBites: { ...stalled.slidingBites, slidingForce: torqueStop, foodWafer: soft } };
+    expect(nextGeometricWearRequest(waferStall, waferRun)).toBeNull();
+    expect(nextGeometricWearRequest(waferStall, { ...waferRun, foodWafer: DEFAULT_FOOD_WAFER })).toMatchObject({ foodWafer: DEFAULT_FOOD_WAFER });
+    expect(nextGeometricWearRequest(open, { ...run, foodWafer: soft })).toBeNull();
+    expect(nextGeometricWearRequest({ ...open, materialExhausted: true }, waferRun)).toMatchObject({ foodWafer: soft });
+    for (const invalid of [{ ...slidingForce, targetForce: NaN }, { ...slidingForce, contactStiffness: 0 }])
+      expect(nextGeometricWearRequest(open, { ...run, slidingForce: invalid })).toBeNull();
+  });
+
   it("batches continuous hinged runs and keeps Step at one increment", () => {
     const state = prepareHingeWear(block(0, 20, 0, 5), lower, { spacing: pitch }, settings, reference);
     const snapshot = hingeSnapshot(state);

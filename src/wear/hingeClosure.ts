@@ -5,6 +5,7 @@ import {
 import { sampleHingeColumns } from "./hingeSampling";
 import { jawHingeOrigin } from "./hingeReference";
 import { validateContactSpread } from "./gaussianContact";
+import { validateSlidingWear } from "./slidingWear";
 import type { Vec3 } from "./crownRows";
 
 export interface HingeClosureSettings {
@@ -38,6 +39,7 @@ export function prepareHingeWear(
   if (options.startingGap != null && (!Number.isFinite(options.startingGap) || options.startingGap < 0))
     throw new Error("Starting gap must be finite and nonnegative.");
   validateContactSpread(spacing, options.contactSpread ?? 0);
+  validateSlidingWear(options);
   if ((options.chipThickness ?? 0) !== 0)
     throw new Error("Hinged closure requires thin-wall chipping to be zero.");
   const origin = jawHingeOrigin(rearPoint, settings);
@@ -62,9 +64,9 @@ export function prepareHingeWear(
     throw new Error("The hinged grid exceeds the column budget. Increase grid spacing.");
   const grid = { originX, originZ, nx, nz, spacing };
   const upperRaster = sampleHingeColumns(upper, grid, spacing * 1e-8, origin, referenceRadius,
-    fraction => onProgress?.(fraction * 0.45, "Sampling upper closing arcs"));
+    fraction => onProgress?.(fraction * 0.45, "Sampling upper closing arcs"), options.slidingWear);
   const lowerRaster = sampleHingeColumns(lower, grid, spacing * 1e-8, origin, referenceRadius,
-    fraction => onProgress?.(0.45 + fraction * 0.45, "Sampling lower closing arcs"));
+    fraction => onProgress?.(0.45 + fraction * 0.45, "Sampling lower closing arcs"), options.slidingWear);
   const state = prepareWearColumns(grid, upperRaster, lowerRaster, options, referenceRadius);
   // The solver orders one unwrapped approach. A gap of a full revolution
   // would let occupied material meet an earlier periodic copy of the row.
@@ -86,14 +88,9 @@ export function advanceHingeWear(state: HingeWearState, target: number, upperSha
 // the extra r/R metric factor, which prepareWearColumns supplies per column.
 export const hingeSnapshot = getWearSnapshot;
 
-/**
- * Convert the mesher's rectangle pairs to world coordinates. Long circular
- * walls (especially the base sides) need intermediate vertices. Use a common
- * inscribed polygon for each row so partially covered neighboring rectangles
- * share the very same edge even when one side has an extra endpoint.
- */
-export function hingeWorldGeometry(state: HingeWearState, mesh: WearSurface, row: "upper" | "lower"): WearSurface {
-  const { origin, referenceRadius } = state.hinge;
+/** The same piecewise-linear arc is used by the mesher and contact overlays. */
+export function hingeSurfaceBasis(state: HingeWearState, row: "upper" | "lower") {
+  const { referenceRadius } = state.hinge;
   // Keep the upper fixed in the configured world frame. The interval solver
   // accounts for seating on the upper side; physically it opens the lower jaw.
   const seating = row === "upper" ? state.initialOpening : 0;
@@ -102,7 +99,6 @@ export function hingeWorldGeometry(state: HingeWearState, mesh: WearSurface, row
   // Sagitta r (1-cos(Δθ/2)) <= pitch/100. One knot step in solver coordinates.
   const angleStep = Math.min(0.1, Math.sqrt(0.08 * state.grid.spacing / maxRadius));
   const step = angleStep * referenceRadius;
-  const p = mesh.positions, n = mesh.normals, color = mesh.colors;
   const knots = new Map<number, [number, number]>();
   function direction(knot: number): [number, number] {
     let result = knots.get(knot);
@@ -122,6 +118,19 @@ export function hingeWorldGeometry(state: HingeWearState, mesh: WearSurface, row
     const length = Math.hypot(x, y);
     return { x, y, nx: x / length, ny: y / length };
   }
+  return { seating, step, edgeDirection };
+}
+
+/**
+ * Convert the mesher's rectangle pairs to world coordinates. Long circular
+ * walls (especially the base sides) need intermediate vertices. Use a common
+ * inscribed polygon for each row so partially covered neighboring rectangles
+ * share the very same edge even when one side has an extra endpoint.
+ */
+export function hingeWorldGeometry(state: HingeWearState, mesh: WearSurface, row: "upper" | "lower"): WearSurface {
+  const { origin } = state.hinge;
+  const { seating, step, edgeDirection } = hingeSurfaceBasis(state, row);
+  const p = mesh.positions, n = mesh.normals, color = mesh.colors;
   let totalQuads = 0;
   function bounds(start: number) {
     // In a pair [A,B,C,A,C,D], A and C are opposite corners.

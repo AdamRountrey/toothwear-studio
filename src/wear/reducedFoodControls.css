@@ -1,0 +1,18 @@
+.wear-food-controls {
+  padding: 12px;
+  border: 1px solid #cddcde;
+  border-radius: 6px;
+  background: #fff;
+}
+.wear-food-controls input[type=range] {
+  width: 100%;
+  margin: 12px 0 2px;
+  accent-color: #26766d;
+}
+.wear-food-toggles { margin: 12px 0; }
+.wear-food-toggles .wear-check { margin: 7px 0; }
+.wear-food-metrics { margin: 12px 0 0; font-size: 11px; }
+.wear-food-metrics > div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; }
+.wear-food-metrics dt { color: #556c76; }
+.wear-food-metrics dd { margin: 0; color: #26433b; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wear-food-section > .wear-secondary { margin-bottom: 10px; }

@@ -10,26 +10,47 @@ import { advanceBiteCycle, emptyBiteCycleMetrics, validateBiteCycleSettings, typ
 import { bakeCrownRow, createCrownRows, crownRowPitch, spaceCrownRows, identityCrownRotations, indexCrownGeometry, isValidCrownRotations, type CrownRowLayout } from "./crownRows";
 import { createCrownSpacingChecker } from "./crownSpacing";
 import {
-  advanceHingeWear, hingeSnapshot, hingeWorldGeometry, prepareHingeWear,
+  advanceHingeWear, hingeSnapshot, hingeWorldGeometry,
   type HingeClosureSettings, type HingeWearState,
 } from "./hingeClosure";
 import { rearLowerReference } from "./hingeReference";
-import { nextGeometricWearRequest, type GeometricRunSettings } from "./runControl";
+import { makeUpperTipFrames } from "./upperTipPreview";
+import { advanceSlidingBite, getBiteContactTracker, loadedSlidingWearState, validateHeadOnWear, validateSlidingForceStop } from "./slidingWear";
+import { buildContactMap, buildRemovalMap } from "./contactMap";
+import { createReducedFoodRun, createReducedFoodPreview, loadReducedFoodModule, type ReducedWearLedger } from "./reducedFood";
+import { normalizeBundleVariation } from "./reducedBundle";
+import { normalizeReducedFoodMaterial, normalizeReducedFoodLaw } from "./reducedFoodMaterial";
+import {prepareFoodHingeWear,normalizeFoodContactResolution,type FoodContactResolution} from "./foodSubcells";
+import { nextGeometricWearRequest, sameHeadOnWear, sameSlidingForce, type GeometricRunSettings } from "./runControl";
+import { sameFoodWafer, validateFoodWafer } from "./foodWafer";
 
 let sources: [WearGeometry, WearGeometry] | undefined;
 let info: [SourceInfo, SourceInfo] | undefined;
 let crownRows: [CrownRowLayout, CrownRowLayout] | undefined;
 let state: WearState | undefined;
+let unloadedView = false;
 let traceSettings: VegetationSettings | undefined;
 let traceRequestId = 0;
 let settings = {
-  spacing: 0.5, autoOpen: true, startingGap: null as number | null, contactSpread: 0, chipThickness: 0,
+  spacing: 0.5, autoOpen: true, startingGap: null as number | null, contactSpread: 0, chipThickness: 0, slidingWear: false,
+  foodContactResolution: "standard" as FoodContactResolution,
   upperPose: identityUpperSetupPose(), lowerPose: identityUpperSetupPose(),
   crownRotations: identityCrownRotations(), crownPitch: 0,
   mode: "geometric" as WearMode, hinge: undefined as HingeClosureSettings | undefined,
 };
 const checkCrownSpacing = createCrownSpacingChecker();
 let cycle: BiteCycleMetrics | undefined;
+let slidingBites: WearSnapshot["slidingBites"];
+let reducedRun: ReturnType<typeof createReducedFoodRun> | undefined;
+let reducedLedger: ReducedWearLedger | undefined;
+let reducedConfig = "";
+
+function clearBiteHistory() {
+  slidingBites = undefined;
+  reducedRun = undefined;
+  reducedLedger = undefined;
+  reducedConfig = "";
+}
 const send = (message: WearResponse, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
 const compute = new WearComputeBackend(status => send({ type: "compute-status", status }));
 
@@ -86,12 +107,26 @@ async function meshForOutput(solid: WearState, row: "upper" | "lower") {
   return isHinged(solid) ? hingeWorldGeometry(solid, mesh, row) : mesh;
 }
 
-async function frame(solveMs = 0, hingeSteps?: WearSnapshot[]) {
+async function displaySurfaces(solid: WearState, unloaded: boolean) {
+  const visible = solid.slidingWear && !unloaded ? loadedSlidingWearState(solid) : solid;
+  const upper = await meshForOutput(visible, "upper");
+  const lower = await meshForOutput(visible, "lower");
+  const transfer = [upper.positions.buffer, upper.colors.buffer, upper.normals.buffer,
+    lower.positions.buffer, lower.colors.buffer, lower.normals.buffer];
+  return { upper, lower, transfer };
+}
+
+function runSnapshot(solid: WearState) {
+  const snapshot = getWearSnapshot(solid);
+  if (slidingBites) snapshot.slidingBites = slidingBites;
+  return snapshot;
+}
+
+async function frame(solveMs = 0, samples?: WearSnapshot[]) {
   if (!state) throw new Error("Prepare the wear grid first.");
   const solid = state;
   const meshStart = performance.now();
-  const upper = await meshForOutput(solid, "upper");
-  const lower = await meshForOutput(solid, "lower");
+  const { upper, lower, transfer } = await displaySurfaces(solid, unloadedView);
   const meshMs = performance.now() - meshStart, previewStart = performance.now();
   let trace: VegetationTrace | undefined;
   if (traceSettings && settings.mode === "geometric" && !isHinged(solid)) {
@@ -101,8 +136,17 @@ async function frame(solveMs = 0, hingeSteps?: WearSnapshot[]) {
       traceSettings = undefined;
     }
   }
-  const transfer = [upper.positions.buffer, upper.colors.buffer, upper.normals.buffer, lower.positions.buffer, lower.colors.buffer, lower.normals.buffer];
   if (trace) transfer.push(trace.pathPositions.buffer, trace.contactPositions.buffer);
+  const tracker = slidingBites?.slidingForce && getBiteContactTracker(solid);
+  const contactMap = reducedLedger && slidingBites && isHinged(solid)
+    ? buildRemovalMap(solid, reducedLedger, slidingBites.completedBites)
+    : tracker && slidingBites ? buildContactMap(solid, tracker, slidingBites.completedBites) : undefined;
+  if (contactMap) {
+    for (const row of [contactMap.upper, contactMap.lower]) {
+      transfer.push(row.corners.buffer, row.pressure.buffer, row.slip.buffer, row.pressureWear.buffer, row.repeats.buffer, row.unresolved.buffer);
+      if (row.foodWear && row.directWear) transfer.push(row.foodWear.buffer, row.directWear.buffer);
+    }
+  }
   const hinge = isHinged(solid) ? {
     origin: solid.hinge.origin,
     rearPoint: solid.hinge.rearPoint,
@@ -110,12 +154,13 @@ async function frame(solveMs = 0, hingeSteps?: WearSnapshot[]) {
     angleDegrees: ((solid.closure - solid.initialOpening) / solid.hinge.referenceRadius) * 180 / Math.PI,
   } : undefined;
   send({
-    type: "frame", upper, lower, grid: solid.grid, mode: settings.mode, cycle, hinge,
-    snapshot: hingeSteps?.at(-1) ?? getWearSnapshot(solid),
-    intermediateSnapshots: hingeSteps?.slice(0, -1),
+    type: "frame", upper, lower, grid: solid.grid, mode: settings.mode, cycle, hinge, unloadedView, contactMap,
+    snapshot: samples?.at(-1) ?? runSnapshot(solid),
+    intermediateSnapshots: samples?.slice(0, -1),
     warnings: [...solid.warnings, ...(cycle?.warnings ?? [])],
     preparation: {
       autoOpen: settings.autoOpen, startingGap: settings.startingGap, upperPose: settings.upperPose,
+      baseSpacing: settings.spacing, effectiveSpacing: solid.grid.spacing, foodContactResolution: settings.foodContactResolution,
       lowerPose: settings.lowerPose, crownRotations: settings.crownRotations, crownPitch: settings.crownPitch,
       hinge: settings.hinge,
     },
@@ -127,16 +172,16 @@ async function frame(solveMs = 0, hingeSteps?: WearSnapshot[]) {
 // GPU work yields to the worker event loop. Serialize commands so reset, preview,
 // export and mode changes cannot overtake a partially completed wear transaction.
 let pending = compute.setPreference("auto");
-let hingeRunGeneration = 0;
+let runGeneration = 0;
 self.onmessage = (event: MessageEvent<WearRequest>) => {
   const message = event.data;
   // A pause only sets a stop flag. The active transaction owns the solid and
   // always returns its finished geometry, even if pause arrives during meshing.
   if (message.type === "pause-hinge") {
-    hingeRunGeneration++;
+    runGeneration++;
     return;
   }
-  const generation = hingeRunGeneration;
+  const generation = runGeneration;
   pending = pending.then(() => handleMessage(message, generation));
 };
 async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge" }>, generation: number) {
@@ -161,6 +206,7 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         } : sourceInfo) as [SourceInfo, SourceInfo];
         state = undefined;
         cycle = undefined;
+        clearBiteHistory();
         traceSettings = undefined;
         settings.upperPose = identityUpperSetupPose();
         settings.startingGap = null;
@@ -180,6 +226,7 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         if (crownRows) crownRows = [crownRows[1], crownRows[0]];
         state = undefined;
         cycle = undefined;
+        clearBiteHistory();
         traceSettings = undefined;
         settings.upperPose = identityUpperSetupPose();
         settings.lowerPose = identityUpperSetupPose();
@@ -205,12 +252,17 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
           startingGap: message.mode === "cycles" ? null : message.startingGap ?? null,
           contactSpread: message.mode === "cycles" ? 0 : message.contactSpread ?? 0,
           chipThickness: message.mode === "cycles" ? 0 : message.chipThickness ?? 0,
+          slidingWear: message.slidingWear ?? false,
+          foodContactResolution: normalizeFoodContactResolution(message.foodContactResolution),
           upperPose: message.upperPose ?? identityUpperSetupPose(), lowerPose: message.lowerPose ?? identityUpperSetupPose(),
           crownRotations: message.crownRotations ?? identityCrownRotations(),
           crownPitch: message.crownPitch ?? (crownRows ? crownRowPitch(crownRows[0]) : 0),
         };
+        if (nextSettings.slidingWear && nextSettings.mode !== "geometric") throw new Error("Tooth sliding wear requires geometric jaw closure.");
         if (nextSettings.hinge && nextSettings.mode !== "geometric") throw new Error("Hinged closure requires the geometric wear model.");
         if (nextSettings.hinge && nextSettings.chipThickness !== 0) throw new Error("Set thin-wall chipping to zero for hinged closure.");
+        if (nextSettings.foodContactResolution === "refined" && (!nextSettings.hinge || !nextSettings.slidingWear))
+          throw new Error("Refined food contact requires a hinged repeated-bite grid.");
         if (!isValidUpperSetupPose(nextSettings.upperPose)) throw new Error("Upper setup translation and rotation must contain finite X, Y and Z values within representable model coordinates.");
         if (!isValidUpperSetupPose(nextSettings.lowerPose)) throw new Error("Lower setup translation and rotation must contain finite X, Y and Z values within representable model coordinates.");
         if (!isValidCrownRotations(nextSettings.crownRotations)) throw new Error("Crown rotations must contain finite X, Y and Z angles for both rows.");
@@ -225,15 +277,16 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         const lower = transformUpperGeometry(rowGeometry[1], nextSettings.lowerPose, pivots[1]);
         const preparation = {
           spacing: nextSettings.spacing, autoOpen: nextSettings.autoOpen, startingGap: nextSettings.startingGap,
-          contactSpread: nextSettings.contactSpread, chipThickness: nextSettings.chipThickness,
+          contactSpread: nextSettings.contactSpread, chipThickness: nextSettings.chipThickness, slidingWear: nextSettings.slidingWear,
           onProgress: (fraction: number, stage: string) => send({ type: "progress", fraction, message: stage }),
         };
         if (nextSettings.hinge) {
           const rearPoint = rearLowerReference(info[1], nextRows?.[1], nextSettings.lowerPose);
-          state = prepareHingeWear(upper, lower, preparation, nextSettings.hinge, rearPoint);
+          state = prepareFoodHingeWear(upper, lower, preparation, nextSettings.hinge, rearPoint, nextSettings.foodContactResolution);
           traceSettings = undefined;
         } else {
           state = prepareWear(upper, lower, preparation);
+          if (nextSettings.slidingWear) traceSettings = undefined;
         }
         cycle = nextSettings.mode === "cycles" ? emptyBiteCycleMetrics() : undefined;
         if (nextSettings.mode === "cycles") {
@@ -247,6 +300,8 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         }, lowerPose: {
           translation: [...nextSettings.lowerPose.translation], rotation: [...nextSettings.lowerPose.rotation],
         }, crownRotations: [[...nextSettings.crownRotations[0]], [...nextSettings.crownRotations[1]]] };
+        unloadedView = false;
+        clearBiteHistory();
         await frame();
         break;
       }
@@ -270,7 +325,9 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
       }
       case "advance": {
         if (!state) throw new Error("Prepare the wear grid first.");
+        if (slidingBites) throw new Error("Reset the wear grid before switching from repeated bites to a single closing stroke.");
         if (settings.mode !== "geometric") throw new Error("Progressive closure is available in geometric mode.");
+        if (settings.slidingWear && message.vegetation) throw new Error("Turn off tooth sliding wear before running vegetation abrasion.");
         const started = performance.now();
         if (isHinged(state)) {
           if (message.vegetation) throw new Error("Vegetation abrasion requires a linear or fixed jaw.");
@@ -282,6 +339,7 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         break;
       }
       case "hinge-run": {
+        if (slidingBites) throw new Error("Reset the wear grid before switching from repeated bites to a single closing stroke.");
         if (!state || !isHinged(state) || settings.mode !== "geometric")
           throw new Error("Prepare a geometric hinge grid before running hinged wear.");
         if (!Number.isFinite(message.target) || message.target < state.closure ||
@@ -296,7 +354,7 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         let next = nextGeometricWearRequest(hingeSnapshot(state), run);
         // Contact uses only the updated material intervals. Keep each measured
         // increment for history and build the display geometry once per slice.
-        while (generation === hingeRunGeneration && next?.type === "advance") {
+        while (generation === runGeneration && next?.type === "advance") {
           const started = performance.now();
           advanceHingeWear(state, next.target, message.share);
           const snapshot = hingeSnapshot(state);
@@ -310,8 +368,102 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         await frame(solveMs, steps);
         break;
       }
+      case "sliding-bites": {
+        if (!state?.slidingWear || settings.mode !== "geometric")
+          throw new Error("Prepare a sliding wear grid before running repeated sliding bites.");
+        if (state.closure !== 0) throw new Error("Reset the wear grid to start repeated bites from the prepared opening.");
+        const { target, share, stopAfter, slidingForce, headOnWear, foodWafer } = message;
+        if (!(target > 0) || !Number.isFinite(target) || !Number.isFinite(share) || share < 0 || share > 1 ||
+            !Number.isSafeInteger(stopAfter) || stopAfter < 1)
+          throw new Error("Use a positive closure limit, a wear share from zero to one and a positive whole number of bites.");
+        if (slidingForce !== undefined) validateSlidingForceStop(slidingForce);
+        if (message.reducedFood) {
+          if (!isHinged(state) || !slidingForce?.targetTorque || share !== .5 || headOnWear || foodWafer)
+            throw new Error("Leaf bundle comparisons require hinge torque, equal wear resistance and exclusive use of the bundle contact model.");
+          if (slidingBites && !reducedRun) throw new Error("Prepare a fresh grid for the leaf bundle comparison.");
+          const options = {
+            food: message.reducedFood === "bundle", feedCenter: message.reducedFoodCenter,
+            bundleVariation: normalizeBundleVariation(message.reducedBundleVariation),
+            material: normalizeReducedFoodMaterial(message.reducedFoodMaterial),
+            foodLaw: normalizeReducedFoodLaw(message.reducedFoodLaw),
+            maxClosureMm: target, torqueNm: slidingForce.targetTorque/1000, stiffnessNPerMm3: slidingForce.contactStiffness,
+          };
+          const key = JSON.stringify(options);
+          if (reducedRun && key !== reducedConfig)
+            throw new Error("Reset the grid before changing the leaf bundle or its bite settings.");
+          const started = performance.now();
+          if (!reducedRun) {
+            reducedRun = createReducedFoodRun(state,options,await loadReducedFoodModule());
+            reducedConfig = key;
+          }
+          const history: WearSnapshot[] = [];
+          while (generation === runGeneration && (slidingBites?.completedBites ?? 0) < stopAfter) {
+            if (slidingBites?.reducedFood && slidingBites.foodRoutingLimited) break;
+            const result = reducedRun.step();
+            state = result.state;
+            reducedLedger = result.surfaceLedger;
+            slidingBites = {
+              completedBites: result.bite, requestedClosure: target, upperShare: share, slidingForce,
+              peakClosure: result.stopClosureMm, initialClosureMm: result.initialClosureMm,
+              contactLimited: result.torqueLimited, limitReason: result.torqueLimited ? "torque" : undefined,
+              reversalForce: result.directN, reversalTorque: result.torqueNm*1000, stalled: false,
+              reducedFood: message.reducedFood, mechanismVolumes: result.volumes, upperFoodN: result.upperFoodN, lowerFoodN: result.lowerFoodN,
+              foodRoutingLimited: result.routingLimited,
+              foodPackingContact: result.foodPackingContact,
+              foodTransport: result.transport,
+              foodLaw:result.foodLaw,effectiveFood:result.effectiveFood,
+            };
+            if (result.bite > 0 && result.bite % 10 ** Math.floor(Math.log10(result.bite)) === 0) history.push(runSnapshot(state));
+            if (result.routingLimited || result.bite >= stopAfter || performance.now()-started >= 500) break;
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
+          if (!history.length || history.at(-1)?.slidingBites !== slidingBites) history.push(runSnapshot(state));
+          await frame(performance.now()-started,history);
+          break;
+        }
+        if (reducedRun) throw new Error("Reset the grid before switching to a different bite model.");
+        if (slidingForce?.targetTorque !== undefined && !isHinged(state))
+          throw new Error("A hinge torque limit requires a prepared hinged jaw.");
+        if (headOnWear !== undefined) validateHeadOnWear(headOnWear, slidingForce);
+        if (foodWafer !== undefined) {
+          if (slidingForce?.targetTorque === undefined) throw new Error("A food wafer requires a hinge torque limit.");
+          validateFoodWafer(foodWafer);
+        }
+        const sliceStart = performance.now();
+        const history: WearSnapshot[] = [];
+        let solveMs = 0, lastYield = sliceStart;
+        while (generation === runGeneration && (slidingBites?.completedBites ?? 0) < stopAfter) {
+          if (slidingBites?.stalled && slidingBites.requestedClosure === target && slidingBites.upperShare === share &&
+              sameSlidingForce(slidingBites.slidingForce, slidingForce) && sameHeadOnWear(slidingBites.headOnWear, headOnWear) &&
+              sameFoodWafer(slidingBites.foodWafer, foodWafer)) break;
+          if (!foodWafer && !state.columns.some(column => column.upperStart < column.upper.length && column.lowerEnd >= 0)) break;
+          const started = performance.now();
+          const result = advanceSlidingBite(state, target, share, slidingForce, { headOnWear, foodWafer, trackContacts: !!slidingForce });
+          const now = performance.now();
+          solveMs += now - started;
+          slidingBites = {
+            ...result, completedBites: (slidingBites?.completedBites ?? 0) + 1, requestedClosure: target, upperShare: share,
+            ...(slidingForce && { slidingForce: { ...slidingForce } }),
+          };
+          // Capture the early transient even if an entire short run fits in
+          // one display frame. Decade spacing bounds history on long runs.
+          const done = slidingBites.completedBites;
+          if (done % 10 ** Math.floor(Math.log10(done)) === 0) history.push(runSnapshot(state));
+          if (result.stalled || slidingBites.completedBites >= stopAfter || now - sliceStart >= 350) break;
+          // Sample an open pose only after a whole bite. Poll pause between bites
+          // without paying for a new display mesh or timer on every fast stroke.
+          if (now - lastYield >= 16) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+            lastYield = performance.now();
+          }
+        }
+        if (!history.length || history.at(-1)?.slidingBites !== slidingBites) history.push(runSnapshot(state));
+        await frame(solveMs, history);
+        break;
+      }
       case "vegetation": {
         if (!state) throw new Error("Prepare the wear grid first.");
+        if (settings.slidingWear) throw new Error("Turn off tooth sliding wear before running vegetation abrasion.");
         if (isHinged(state)) throw new Error("Vegetation abrasion requires a linear or fixed jaw.");
         if (settings.mode !== "geometric") throw new Error("Vegetation abrasion is available in geometric mode.");
         const started = performance.now();
@@ -322,6 +474,7 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
       case "trace": {
         try {
           if (!state) throw new Error("Prepare the wear grid to view vegetation paths.");
+          if (settings.slidingWear) throw new Error("Turn off tooth sliding wear to view vegetation paths.");
           if (isHinged(state)) throw new Error("Vegetation paths require a linear or fixed jaw.");
           if (settings.mode !== "geometric") throw new Error("Vegetation paths are available in geometric mode.");
           const trace = await compute.trace(state, message.settings);
@@ -334,10 +487,70 @@ async function handleMessage(message: Exclude<WearRequest, { type: "pause-hinge"
         break;
       }
       case "trace-off": traceSettings = undefined; break;
+      case "reduced-food-preview": {
+        try {
+          if (!state?.slidingWear || !isHinged(state) || state.closure !== 0)
+            throw new Error("Prepare a reopened hinge bite to preview the leaf bundle.");
+          const previewOptions = { food: true, maxClosureMm: message.target,
+            torqueNm: message.torqueNm, stiffnessNPerMm3: message.stiffnessNPerMm3,
+            feedCenter: message.feedCenter ?? reducedRun?.feedCenter, initialClosureMm: reducedRun?.initialClosureMm,
+            material: normalizeReducedFoodMaterial(message.reducedFoodMaterial),
+            foodLaw: normalizeReducedFoodLaw(message.reducedFoodLaw),
+            bundleVariation: normalizeBundleVariation(message.bundleVariation), initialBiteIndex: slidingBites?.completedBites ?? 0 };
+          const activeOptions = reducedRun ? JSON.parse(reducedConfig) : undefined;
+          const activeVariation = normalizeBundleVariation(activeOptions?.bundleVariation);
+          const matchesRun = activeOptions?.food && activeOptions.maxClosureMm === message.target &&
+            activeOptions.torqueNm === message.torqueNm && activeOptions.stiffnessNPerMm3 === message.stiffnessNPerMm3 &&
+            JSON.stringify(activeOptions.material) === JSON.stringify(previewOptions.material) &&
+            activeVariation.enabled === previewOptions.bundleVariation.enabled && activeVariation.seed === previewOptions.bundleVariation.seed &&
+            (!message.feedCenter || message.feedCenter.every((value,axis)=>value===reducedRun!.feedCenter[axis]));
+          const preview = matchesRun ? reducedRun!.preview() :
+            createReducedFoodPreview(state, previewOptions, await loadReducedFoodModule());
+          const transfer: Transferable[] = [preview.leafOutlinePositions.buffer];
+          for (const frame of preview.frames) {
+            for (const values of [frame.sitePositions,frame.siteAxis,frame.siteThicknessMm,frame.siteCoverage,
+              frame.sitePressureMPa,frame.siteDamage,frame.stripPositions,frame.stripLoadN,frame.stripDamage])
+              transfer.push(values.buffer);
+            if (frame.stripClear) transfer.push(frame.stripClear.buffer);
+          }
+          send({ type: "reduced-food-preview", requestId: message.requestId, preview }, transfer);
+        } catch (error) {
+          send({ type: "reduced-food-preview-error", requestId: message.requestId, message: error instanceof Error ? error.message : String(error) });
+        }
+        break;
+      }
+      case "wafer-preview": {
+        try {
+          if (!state?.slidingWear || !isHinged(state) || state.closure !== 0 || !message.stop.targetTorque)
+            throw new Error("Prepare a repeated hinge bite with a torque limit to preview the wafer.");
+          // Sliding updates replace interval entries and advance per-column cursors.
+          // Give this bite its own cursors, interval lists, counters and solver workspace.
+          const probe: HingeWearState = { ...state, warnings: [...state.warnings],
+            columns: state.columns.map(c => ({ ...c, upper: c.upper.slice(), lower: c.lower.slice() })) };
+          const upperTips = sources && crownRows && message.foodWafer.motion === "lower-carried"
+            ? makeUpperTipFrames(sources[0], spaceCrownRows(crownRows, settings.crownPitch)[0], settings.crownRotations[0], settings.upperPose)
+            : undefined;
+          const result = advanceSlidingBite(probe, message.target, message.share, message.stop,
+            { foodWafer: message.foodWafer, captureWaferPreview: true, waferUpperTips: upperTips });
+          if (!result.waferPreview) throw new Error("The solver did not return wafer samples.");
+          send({ type: "wafer-preview", requestId: message.requestId, preview: result.waferPreview });
+        } catch (error) {
+          send({ type: "wafer-preview-error", requestId: message.requestId, message: error instanceof Error ? error.message : String(error) });
+        }
+        break;
+      }
+      case "sliding-surface-view": {
+        if (!state?.slidingWear) throw new Error("Prepare a sliding wear run to inspect its unloaded surfaces.");
+        const { upper, lower, transfer } = await displaySurfaces(state, message.unloaded);
+        unloadedView = message.unloaded;
+        send({ type: "sliding-surface-view", unloaded: unloadedView, upper, lower }, transfer);
+        break;
+      }
       case "export": {
         if (!state) throw new Error("Prepare the wear grid first.");
         const mesh = await meshForOutput(state, message.row);
-        const buffer = encodeWearPly(mesh, message.row === "upper" && !isHinged(state) ? -state.closure : 0);
+        const buffer = encodeWearPly(mesh, message.row === "upper" && !isHinged(state) ? -state.closure : 0,
+          state.slidingWear ? "Toothwear Studio sliding wear: unloaded material at the current jaw pose" : undefined);
         send({ type: "exported", row: message.row, buffer }, [buffer]);
       }
     }

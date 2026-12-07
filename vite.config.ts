@@ -5,5 +5,5 @@ export default defineConfig({
   base: "./",
   publicDir: "public",
   plugins: [react()],
-  worker: { rollupOptions: { output: { entryFileNames: "assets/[name]-solver-r2-[hash].js" } } },
+  worker: { rollupOptions: { output: { entryFileNames: "assets/[name]-solver-r3-[hash].js" } } },
 });

@@ -1,0 +1,26 @@
+.wear-food-bundle-key {
+  position: absolute;
+  right: 18px;
+  bottom: 48px;
+  max-width: min(290px, calc(100% - 36px));
+  padding: 8px 10px;
+  border: 1px solid #47606b;
+  border-radius: 6px;
+  color: #d7e5e1;
+  background: #14232df2;
+  font-size: 11px;
+  line-height: 1.45;
+  pointer-events: auto;
+}
+.wear-food-bundle-key strong { color: #f0f7ec; font-size: 12px; }
+.wear-food-bundle-key p { margin: 5px 0 0; }
+.wear-food-bundle-key details { margin-top: 5px; }
+.wear-food-bundle-key summary { cursor: pointer; color: #acc3c1; }
+.wear-food-bundle-key summary:hover { color: #f0f7ec; }
+.wear-food-bundle-colors { display: flex; flex-wrap: wrap; gap: 3px 10px; margin-top: 5px; }
+.wear-food-bundle-colors span { display: inline-flex; align-items: center; gap: 5px; }
+.wear-food-bundle-colors i { display: inline-block; width: 13px; border-top: 2px solid; }
+.wear-food-bundle-key .wear-food-bundle-note { color: #acc3c1; font-size: 10px; }
+@media (max-width: 800px) {
+  .wear-food-bundle-key { right: 12px; bottom: 44px; max-width: min(250px, calc(100% - 24px)); font-size: 10px; }
+}

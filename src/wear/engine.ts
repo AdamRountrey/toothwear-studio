@@ -2,6 +2,9 @@ import { collectSlidingVegetationContacts, validateVegetationTransportGrid, type
 import { applyVegetationSlabs, ensureWearPatches, extractPatchSurface, refreshTransportColumns, type WearPatch, type WearBox, type WearCutBox } from "./wearPatches";
 import { gaussianClosureBound, gaussianContactStep, hasGaussianNeighbors, hasGaussianOpposition, validateContactSpread } from "./gaussianContact";
 import { chipThinWalls, validateChipThickness } from "./thinWallChipping";
+import { advanceSlidingWear, validateSlidingWear, type SlidingBiteResult, type SlidingForceStop } from "./slidingWear";
+import type {ReducedTransportDiagnostics,ReducedEffectiveFoodDiagnostics} from "./reducedFoodKernel.mjs";
+import type {ReducedFoodLaw} from "./reducedFoodMaterial";
 
 /**
  * Geometric, quasistatic mutual wear along -Y. Each XZ sample contains all of its
@@ -24,6 +27,8 @@ export interface WearGrid {
 
 export interface PrepareWearOptions {
   spacing: number;
+  /** Direct tooth contact with compliant loading and sliding-dependent material loss. */
+  slidingWear?: boolean;
   /** Gaussian footprint standard deviation in model units; zero is exact contact. */
   contactSpread?: number;
   /** Optional narrow-cap breakage threshold; zero disables geometric chipping. */
@@ -68,6 +73,9 @@ export interface Interval {
   max: number;
   initialMin: number;
   initialMax: number;
+  /** Source tangent-plane gradients in the sampling chart. Used for isolated sliding contacts. */
+  initialMinSlope?: [number, number];
+  initialMaxSlope?: [number, number];
   vegetationMin?: boolean;
   vegetationMax?: boolean;
   /** Contact-only recession markers, distinct from optional chipped caps. */
@@ -89,6 +97,13 @@ export interface WearColumn {
 
 export interface WearState {
   grid: WearGrid;
+  waferUpperVolume?: number;
+  waferLowerVolume?: number;
+  slidingWear?: boolean;
+  slidingLoadLimited?: boolean;
+  slidingMaxDeflection?: number;
+  slidingLimitCell?: number;
+  slidingLimitReason?: "deflection" | "layer" | "force" | "torque";
   contactSpread?: number;
   chipThickness?: number;
   chippedUpperVolume?: number;
@@ -153,7 +168,46 @@ export function getWearSolidBoxes(state: WearState, row: "upper" | "lower", cell
   }));
 }
 
+export type ReducedFoodMode = "bundle" | "dry";
+export type RowVolumes = { upper: number; lower: number };
+
+/** The reduced solver books wear after reopening, with separate material ledgers. */
+type ReducedBiteResult = Omit<SlidingBiteResult, "closingUpperVolume" | "closingLowerVolume" | "openingUpperVolume" | "openingLowerVolume" | "peakDeflection"> & {
+  closingUpperVolume?: never;
+  closingLowerVolume?: never;
+  openingUpperVolume?: never;
+  openingLowerVolume?: never;
+  peakDeflection?: never;
+  reducedFood: ReducedFoodMode;
+  /** A food/contact representation limit rejected this incomplete bite; stop until reset. */
+  foodRoutingLimited?: boolean;
+  foodTransport?: ReducedTransportDiagnostics;
+  foodLaw?:ReducedFoodLaw;
+  effectiveFood?:ReducedEffectiveFoodDiagnostics;
+  /** Completed static bite supported by the retained-food thickness floor. */
+  foodPackingContact?: {
+    peakProjectedPressureMPa:number;
+    activeProjectedAreaMm2:number;
+    contactCount:number;
+    upperReactionN:number;
+    lowerReactionN:number;
+  };
+  initialClosureMm: number;
+  upperFoodN: number;
+  lowerFoodN: number;
+  mechanismVolumes: { food: RowVolumes; direct: RowVolumes };
+};
+
 export interface WearSnapshot {
+  /** Latest stroke diagnostics at the open pose. A reduced-food representation
+   * failure keeps the previous completed count/material and marks its trial. */
+  slidingBites?: ((SlidingBiteResult & {reducedFood?: undefined; mechanismVolumes?: undefined}) | ReducedBiteResult)
+    & { completedBites: number; requestedClosure: number; upperShare: number; slidingForce?: SlidingForceStop };
+  slidingWear?: boolean;
+  slidingLoadLimited?: boolean;
+  slidingMaxDeflection?: number;
+  slidingLimitCell?: number;
+  slidingLimitReason?: WearState["slidingLimitReason"];
   contactSpread?: number;
   chipThickness?: number;
   chippedUpperVolume?: number;
@@ -227,6 +281,25 @@ export function validateGeometry(geometry: WearGeometry, label: string): Bounds 
   return bounds;
 }
 
+/** Only sliding wear retains a source tangent at cell-boundary intersections. */
+export interface ColumnCrossing {
+  y: number;
+  direction: number;
+  slope?: [number, number];
+}
+
+export function triangleUnitNormal(p: Float32Array, a: number, b: number, c: number): [number, number, number] | undefined {
+  const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+  const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
+  const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+  const length = Math.hypot(x, y, z);
+  return length > 0 ? [x / length, y / length, z / length] : undefined;
+}
+
+// A nearly tangent crossing can still bound solid material, even if the slope
+// estimate is ill-conditioned. Leave its optional gradient out in that case.
+export const MIN_SLOPE_NORMAL_COMPONENT = 1e-8;
+
 /**
  * Rasterize oriented crossings using nonzero winding. Consistently oriented
  * overlapping closed shells form a union; reversed nested shells form cavities.
@@ -236,14 +309,15 @@ export function sampleSolidColumns(
   geometry: WearGeometry,
   grid: WearGrid,
   epsilon: number,
-  progress: (fraction: number) => void
+  progress: (fraction: number) => void,
+  captureSlopes = false
 ): { columns: Interval[][]; openColumns: number } {
   const { positions, indices } = geometry;
   const { spacing, originX, originZ, nx, nz } = grid;
   // A deterministic sub-cell offset avoids ambiguous shared triangle vertices.
   // Its magnitude is far below the spatial resolution represented by a column.
   const offsetX = 0.500013, offsetZ = 0.500029;
-  const hits: Array<Array<{ y: number; direction: number }> | undefined> = new Array(nx * nz);
+  const hits: Array<ColumnCrossing[] | undefined> = new Array(nx * nz);
   const triangleCount = (indices?.length ?? positions.length / 3) / 3;
   for (let triangle = 0; triangle < triangleCount; triangle++) {
     const ia = (indices ? indices[triangle * 3] : triangle * 3) * 3;
@@ -258,6 +332,11 @@ export function sampleSolidColumns(
     const maxI = Math.min(nx - 1, Math.floor((Math.max(ax, bx, cx) - originX) / spacing - offsetX));
     const minJ = Math.max(0, Math.ceil((Math.min(az, bz, cz) - originZ) / spacing - offsetZ));
     const maxJ = Math.min(nz - 1, Math.floor((Math.max(az, bz, cz) - originZ) / spacing - offsetZ));
+    let slope: [number, number] | undefined;
+    if (captureSlopes && minI <= maxI && minJ <= maxJ) {
+      const n = triangleUnitNormal(positions, ia, ib, ic);
+      if (n && Math.abs(n[1]) > MIN_SLOPE_NORMAL_COMPONENT) slope = [-n[0] / n[1], -n[2] / n[1]];
+    }
     for (let j = minJ; j <= maxJ; j++) {
       const z = originZ + (j + offsetZ) * spacing;
       for (let i = minI; i <= maxI; i++) {
@@ -278,7 +357,9 @@ export function sampleSolidColumns(
         if (Math.abs(c) <= 1e-10 && !ownsEdge(ax,az,bx,bz)) continue;
         const y = a * positions[ia + 1] + b * positions[ib + 1] + c * positions[ic + 1];
         const cell = j * nx + i;
-        (hits[cell] ??= []).push({ y, direction: Math.sign(denominator) });
+        const hit: ColumnCrossing = { y, direction: Math.sign(denominator) };
+        if (slope) hit.slope = slope;
+        (hits[cell] ??= []).push(hit);
       }
     }
     if (triangle % 8192 === 0) progress(triangle / triangleCount);
@@ -289,8 +370,21 @@ export function sampleSolidColumns(
   return result;
 }
 
+function coincidentSlope(ray: ColumnCrossing[], start: number, end: number, direction: number) {
+  let slope: [number, number] | undefined;
+  for (let i = start; i < end; i++) {
+    if (ray[i].direction * direction <= 0) continue;
+    const next = ray[i].slope;
+    if (!next) return undefined;
+    if (slope && (Math.abs(slope[0] - next[0]) > 1e-7 * (1 + Math.abs(next[0]))
+      || Math.abs(slope[1] - next[1]) > 1e-7 * (1 + Math.abs(next[1])))) return undefined;
+    slope = next;
+  }
+  return slope;
+}
+
 export function solidIntervalsFromHits(
-  hits: Array<Array<{ y: number; direction: number }> | undefined>,
+  hits: Array<ColumnCrossing[] | undefined>,
   epsilon: number
 ): { columns: Interval[][]; openColumns: number } {
   const columns: Interval[][] = new Array(hits.length);
@@ -301,7 +395,7 @@ export function solidIntervalsFromHits(
     columns[cell] = intervals;
     if (!ray) continue;
     ray.sort((a, b) => a.y - b.y);
-    const crossings: Array<{ y: number; direction: number }> = [];
+    const crossings: ColumnCrossing[] = [];
     for (let i = 0; i < ray.length;) {
       const y = ray[i].y;
       let direction = 0, end = i;
@@ -310,7 +404,8 @@ export function solidIntervalsFromHits(
         end++;
       }
       // Opposite coincident crossings are a tangency or a touching-shell seam.
-      if (direction !== 0) crossings.push({ y, direction });
+      if (end === i + 1) crossings.push(ray[i]);
+      else if (direction !== 0) crossings.push({ y, direction, slope: coincidentSlope(ray, i, end, direction) });
       i = end;
     }
     if (crossings.reduce((winding, crossing) => winding + crossing.direction, 0) !== 0) {
@@ -318,12 +413,19 @@ export function solidIntervalsFromHits(
       continue;
     }
     let winding = 0, start = 0;
+    let startSlope: ColumnCrossing["slope"];
     for (const crossing of crossings) {
       const previousWinding = winding;
       winding += crossing.direction;
-      if (previousWinding === 0 && winding !== 0) start = crossing.y;
+      if (previousWinding === 0 && winding !== 0) {
+        start = crossing.y;
+        startSlope = crossing.slope;
+      }
       if (previousWinding !== 0 && winding === 0 && crossing.y - start > epsilon) {
-        intervals.push({ min: start, max: crossing.y, initialMin: start, initialMax: crossing.y });
+        const interval: Interval = { min: start, max: crossing.y, initialMin: start, initialMax: crossing.y };
+        if (startSlope) interval.initialMinSlope = startSlope;
+        if (crossing.slope) interval.initialMaxSlope = crossing.slope;
+        intervals.push(interval);
       }
     }
   }
@@ -340,6 +442,7 @@ export function prepareWear(
   if (startingGap !== null && (!Number.isFinite(startingGap) || startingGap < 0)) throw new Error("Starting gap must be finite and nonnegative.");
   validateContactSpread(spacing, contactSpread);
   validateChipThickness(spacing, chipThickness);
+  validateSlidingWear(options);
   if (!Number.isSafeInteger(maxColumns) || maxColumns <= 0) throw new Error("Column limit must be a positive integer.");
   const upperBounds = validateGeometry(upper, "Upper row");
   const lowerBounds = validateGeometry(lower, "Lower row");
@@ -352,8 +455,8 @@ export function prepareWear(
   }
   const grid = { originX, originZ, spacing, nx, nz };
   const epsilon = spacing * 1e-8;
-  const upperRaster = sampleSolidColumns(upper, grid, epsilon, fraction => onProgress?.(fraction * 0.45, "Sampling upper row"));
-  const lowerRaster = sampleSolidColumns(lower, grid, epsilon, fraction => onProgress?.(0.45 + fraction * 0.45, "Sampling lower row"));
+  const upperRaster = sampleSolidColumns(upper, grid, epsilon, fraction => onProgress?.(fraction * 0.45, "Sampling upper row"), options.slidingWear);
+  const lowerRaster = sampleSolidColumns(lower, grid, epsilon, fraction => onProgress?.(0.45 + fraction * 0.45, "Sampling lower row"), options.slidingWear);
   return prepareWearColumns(grid, upperRaster, lowerRaster, options);
 }
 
@@ -367,6 +470,7 @@ export function prepareWearColumns(
 ): WearState {
   const { nx, nz, spacing } = grid;
   const { contactSpread = 0, chipThickness = 0, autoOpen = false, startingGap = null, onProgress } = options;
+  validateSlidingWear(options);
   const epsilon = spacing * 1e-8;
   const columns: WearColumn[] = new Array(nx * nz);
   let initialUpperVolume = 0, initialLowerVolume = 0;
@@ -421,6 +525,7 @@ export function prepareWearColumns(
   if (lowerRaster.openColumns) warnings.push(`Lower row: ${lowerRaster.openColumns} open or ambiguous columns omitted; repair mesh holes for more complete coverage.`);
   const state: WearState = {
     grid, columns, epsilon, closure: 0, initialOpening, startingGap,
+    ...(options.slidingWear ? { slidingWear: true, slidingMaxDeflection: 0, slidingLoadLimited: false } : {}),
     ...(contactSpread > 0 ? { contactSpread } : {}),
     ...(chipThickness > 0 ? { chipThickness } : {}),
     firstContactClosure: Math.max(0, minGap + initialOpening),
@@ -529,6 +634,10 @@ function validateGaussianClosureBatch(state: WearState, targetClosure: number): 
 
 /** Update solids only when a combined step will rebuild transport immediately afterward. */
 export function applyContactWear(state: WearState, targetClosure: number, upperWearShare: number): void {
+  if (state.slidingWear) {
+    advanceSlidingWear(state, targetClosure, upperWearShare);
+    return;
+  }
   const spread = state.contactSpread ?? 0;
   const chipping = (state.chipThickness ?? 0) > 0;
   validateChippingMode(state);
@@ -649,6 +758,7 @@ function normalizedVegetationSettings(settings: VegetationSettings): VegetationS
 }
 
 function validateVegetation(state: WearState, distance: number, settings: VegetationSettings) {
+  if (state.slidingWear) throw new Error("Sliding tooth wear requires vegetation to be off. Prepare a fresh grid.");
   if (!Number.isFinite(distance) || distance < 0) throw new Error("Vegetation pull distance must be finite and nonnegative.");
   if (!["+x", "-x", "+z", "-z"].includes(settings.direction)) throw new Error("Choose a vegetation pull direction along X or Z.");
   if (!Number.isFinite(settings.centerY) || !Number.isFinite(settings.thickness) || settings.thickness <= 0
@@ -837,7 +947,7 @@ export function getWearSnapshot(state: WearState): WearSnapshot {
       if(patch.upperStart>=patch.upper.length || patch.lowerEnd<0) continue;
       active=true;
       const gap = patch.upper[patch.upperStart].min - state.closure - patch.lower[patch.lowerEnd].max;
-      if(Math.abs(gap)<=state.epsilon*4) {
+      if(state.slidingWear ? gap <= state.epsilon * 4 : Math.abs(gap) <= state.epsilon * 4) {
         contact=true;
         contactArea += "minX" in patch ? (patch.maxX-patch.minX)*(patch.maxZ-patch.minZ) : state.grid.spacing**2;
       }
@@ -846,6 +956,10 @@ export function getWearSnapshot(state: WearState): WearSnapshot {
     if(contact) contactColumns++;
   }
   return {
+    ...(state.slidingWear ? {
+      slidingWear: true, slidingLoadLimited: state.slidingLoadLimited, slidingMaxDeflection: state.slidingMaxDeflection,
+      slidingLimitCell: state.slidingLimitCell, slidingLimitReason: state.slidingLimitReason,
+    } : {}),
     contactSpread: state.contactSpread ?? 0,
     chipThickness: state.chipThickness ?? 0,
     chippedUpperVolume: state.chippedUpperVolume ?? 0,
@@ -855,8 +969,8 @@ export function getWearSnapshot(state: WearState): WearSnapshot {
     vegetation: { ...state.vegetation, settings: state.vegetation.settings ? { ...state.vegetation.settings } : null },
     initialUpperVolume: state.initialUpperVolume, initialLowerVolume: state.initialLowerVolume,
     removedUpperVolume: state.removedUpperVolume, removedLowerVolume: state.removedLowerVolume,
-    contactRemovedUpperVolume: Math.max(0, state.removedUpperVolume - state.vegetation.removedUpperVolume - (state.chippedUpperVolume ?? 0)),
-    contactRemovedLowerVolume: Math.max(0, state.removedLowerVolume - state.vegetation.removedLowerVolume - (state.chippedLowerVolume ?? 0)),
+    contactRemovedUpperVolume: Math.max(0, state.removedUpperVolume - state.vegetation.removedUpperVolume - (state.chippedUpperVolume ?? 0) - (state.waferUpperVolume ?? 0)),
+    contactRemovedLowerVolume: Math.max(0, state.removedLowerVolume - state.vegetation.removedLowerVolume - (state.chippedLowerVolume ?? 0) - (state.waferLowerVolume ?? 0)),
     remainingUpperVolume: Math.max(0, state.initialUpperVolume - state.removedUpperVolume),
     remainingLowerVolume: Math.max(0, state.initialLowerVolume - state.removedLowerVolume),
     contactArea, contactColumns,
