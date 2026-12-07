@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowDownToLine, ArrowLeftRight, Check, ChevronRight, Eye, Focus, Layers3, Leaf, LoaderCircle, Move3d, Pause, Play, Rotate3d, RotateCcw, SkipForward, Upload } from "lucide-react";
 import { WearViewport, type WearMesh, type WearView, type WearShading } from "./WearViewport";
 import type { VegetationDirection, VegetationSettings, WearSnapshot } from "./engine";
@@ -292,12 +292,16 @@ export function WearApp() {
   const hasWornSurfaces = !!preparedStroke && (preparedStroke.removedUpperVolume > 0 || preparedStroke.removedLowerVolume > 0);
   const lastReduced = !dirty && lastSlidingBite?.reducedFood ? lastSlidingBite : undefined;
   const lastBiteRange = lastReduced ? { start:lastReduced.initialClosureMm, end:lastReduced.peakClosure } : undefined;
-  const previewPose = hinged && original && hingeOrigin && !locked && (panel === "run" || panel === "display" && !!lastReduced)
+  const previewPose = hinged && original && hingeOrigin && !locked && (panel === "setup" || panel === "run" || panel === "display" && !!preparedStroke)
     ? hingePreviewPose(motionFraction ?? 0, { distance: hingeDistance, offset: hingeOffset }, stopMode, depth, preparedStroke, lastBiteRange) : null;
   const canPreview = previewPose !== null;
   const wantsWaferPreview = !!(showWafer && foodWafer && slidingForce && !forceError && preparedStroke?.slidingWear
     && canPreview && Number.isFinite(target) && target > 0);
   const activeWafer = wantsWaferPreview ? waferPreview : null;
+  const previewHingeMotion = useCallback((fraction: number | null) => {
+    setShowWafer(false);
+    setMotionFraction(fraction);
+  }, []);
   const waferTravel = (activeWafer?.peakClosure ?? 0) * (1 - Math.abs(2 * waferProgress - 1));
   const waferAngle = activeWafer && preparedStroke && hingeFrame
     ? (waferTravel - preparedStroke.initialOpening) / hingeFrame.referenceRadius * 180 / Math.PI : undefined;
@@ -961,6 +965,7 @@ export function WearApp() {
     }
   }
   function showPanel(next: "run" | "setup" | "display") {
+    if (next !== panel) { setMotionFraction(null); stopSetupTools(); }
     setPanel(next);
     if (window.matchMedia("(max-width: 800px)").matches) rail.current?.scrollIntoView({ block: "start" });
     else rail.current?.scrollTo({ top: 0 });
@@ -1330,44 +1335,57 @@ export function WearApp() {
               {setupStarted && <p className="wear-note">Reset to unworn geometry to change placement settings.</p>}
             </details>
             </>}
-            {validCrownSpacing && <button className="wear-primary full" disabled={locked} onClick={() => showPanel("run")}>Continue to Run <ChevronRight size={15} /></button>}
           </section>}
 
-          {panel === "run" && !original && <section className="wear-section"><h2>Run a simulation</h2>
-            <p className="wear-note">{busy ? status : "Load a pair of tooth rows before choosing how to wear them."}</p>
-            {!busy && <button className="wear-primary full" onClick={() => showPanel("setup")}>Choose tooth rows <ChevronRight size={14} /></button>}
-          </section>}
-          <section className="wear-section wear-jaw-section" hidden={panel !== "run" || !original} aria-labelledby="jaw-motion-heading">
-            <h2 id="jaw-motion-heading">Jaw motion <ArrowDown size={16} /></h2>
-            <p className="wear-note">Bite model: <strong>{reducedFood === "bundle" ? reducedFoodLaw==="effective"?"Effective food contact + direct tooth wear":"Connected leaf bundle · diagnostic" : reducedFood === "dry" ? "Direct tooth wear only (no food)" : "Standard tooth wear"}</strong></p>
-            <button type="button" className="wear-text-button" onClick={() => showPanel("setup")}>Change bite model in Setup <ChevronRight size={13}/></button>
+          <section className="wear-section wear-jaw-section" hidden={panel !== "setup" || !original} aria-labelledby="jaw-motion-heading">
+            <h2 id="jaw-motion-heading">Jaw motion <Rotate3d size={16}/></h2>
             {!reducedFood && <div className="wear-jaw-options" role="group" aria-label="Jaw motion">
                 <button aria-pressed={!fixedJaw && !hinged} disabled={locked} onClick={() => changeJawMotion("closing")}><ArrowDown size={17} /><strong>Translate along Y</strong><span>Straight closure</span></button>
                 <button aria-pressed={hinged} disabled={locked} onClick={() => changeJawMotion("hinge")}><Rotate3d size={17} /><strong>Lower jaw hinge</strong><span>Upper row stays fixed</span></button>
                 <button aria-pressed={fixedJaw} disabled={locked || chipThickness > 0 || (snapshot?.chipThickness ?? 0) > 0} onClick={() => changeJawMotion("fixed")}><Leaf size={17} /><strong>Hold jaw fixed</strong><span>Vegetation wear only</span></button>
               </div>}
-            <div className={repeatedSliding ? "wear-field-pair" : undefined}>
-              {repeatedSliding && <NumberField label="Number of bites" value={slidingBiteCount} min={1} step="1" suffix="bites" disabled={locked} onChange={setSlidingBiteCount} />}
-              {fixedJaw && <NumberField label="Total pull distance" value={pullTarget} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setPullTarget} />}
+            {reducedFood && <p className="wear-note">The lower jaw rotates about the hinge; the upper row stays fixed.</p>}
+              {hinged && <details className="wear-run-details" open><summary>Hinge position &amp; motion preview</summary><fieldset className="wear-pose wear-hinge-panel">
+                <legend>Hinge position</legend>
+                {setupStarted && <p className="wear-note">Reset to unworn teeth to edit the hinge. Motion preview preserves the current worn surfaces.</p>}
+                <div className="wear-field-pair">
+                  <NumberField label="Rear tooth to hinge · X" value={hingeDistance} min={0.001} step="any" suffix={unit} disabled={locked || setupStarted} onChange={value => {
+                    setHingeDistance(value); invalidateSetup("Hinge position changed. Prepare the grid to apply it.");
+                  }} />
+                  <NumberField label="Vertical offset · Y" value={hingeOffset} step="any" suffix={unit} disabled={locked || setupStarted} onChange={value => {
+                    setHingeOffset(value); invalidateSetup("Hinge height changed. Prepare the grid to apply it.");
+                  }} />
+                </div>
+                {panel === "setup" && previewPose && !activeBundle && <HingeMotionControls pose={previewPose} fraction={motionFraction} onFraction={previewHingeMotion}
+                  unit={unit} prepared={!!preparedStroke} worn={hasWornSurfaces} lastPeak={preparedStroke?.slidingBites?.peakClosure} />}
+                {wantsWaferPreview && <p className="wear-note">Using the hinge controls exits the wafer preview; it does not change the food model or wear.</p>}
+                <p className="wear-note">X measures straight back from {crownRows || !info ? "the rear lower crown center" : "the estimated rear end of the lower mesh at occlusal height"}. Its default is 10 cm for millimetre-scale teeth. Positive Y raises the joint at that X position.</p>
+                {!validHinge && <p className="wear-warning">Enter a positive hinge distance and a finite vertical offset.</p>}
+                <label className="wear-check"><input type="checkbox" checked={showHinge} onChange={event => { setShowHinge(event.target.checked); if (event.target.checked) setFitKey(k => k + 1); }} /> Show hinge guides</label>
+                {showHinge && <p className="wear-note">Blue guides show X and Y in the setup pose. The gold radius follows the rear tooth.</p>}
+                {!viewingMotion && hingeFrame && snapshot && <p className="wear-note">Lower jaw rotation from setup <strong>{format(hingeFrame.angleDegrees, 2)}°</strong></p>}
+              </fieldset></details>}
+            {!fixedJaw && <details className="wear-run-details" open><summary>Closure limit and reference</summary>
               {!fixedJaw && <NumberField label={stopMode === "contact" ? "Closure past first contact" : "Maximum closure"} value={depth} min={0.001} step="any" suffix={unit} disabled={locked || !!lastReduced} onChange={setDepth} />}
-            </div>
-            {reducedFood && <p className="wear-note">The lower jaw reopens at {format(torqueNm, 2)} N·m or the closure limit. Each bite starts on the worn teeth.</p>}
-            {repeatedSliding && (!Number.isSafeInteger(slidingBiteCount) || slidingBiteCount < 1) && <p className="wear-warning">Enter a positive whole number of bites.</p>}
-            {!fixedJaw && (!Number.isFinite(depth) || depth <= 0) && <p className="wear-warning">Enter a closure distance greater than zero.</p>}
-            {fixedJaw && (!Number.isFinite(pullTarget) || pullTarget <= 0) && <p className="wear-warning">Enter a pull distance greater than zero.</p>}
-            {repeatedSliding && forceError && <p className="wear-warning">{forceError}</p>}
-            {hinged && !validHinge && <p className="wear-warning">Check the hinge distance and vertical offset in Hinge position &amp; motion preview.</p>}
-            {dirty && snapshot && <p className="wear-warning">Prepare the grid to apply edited settings, or reset to restore the last prepared settings.</p>}
-            {snapshot && (repeatedSliding ? slidingBiteCount < slidingBitesDone : fixedJaw ? pullTarget < cumulativePull - 1e-8 : target < closure - 1e-8) && <p className="wear-warning">Reset the run to use a stopping point before the current {repeatedSliding ? "bite count" : fixedJaw ? "cumulative pull distance" : "closure"}.</p>}
-            {original && canPrepare && (!snapshot || dirty)
-              ? <button className="wear-primary full" onClick={() => prepare()}><Layers3 size={14} />Prepare wear grid</button>
-              : (!original || !snapshot || dirty) && !busy && <button className="wear-secondary full wear-setup-link" onClick={() => showPanel("setup")}><Layers3 size={14} />{!original ? "Load teeth in Setup" : "Review settings in Setup"}<ChevronRight size={13} /></button>}
-            {((snapshot && !dirty && !complete) || running) && <div className="wear-run-buttons"><button className="wear-primary" disabled={running ? false : !canAdvance} onClick={() => running ? pause() : advance(true)}>{running ? <Pause size={16} /> : <Play size={16} />}{running ? "Pause" : repeatedSliding ? "Run bites" : fixedJaw ? "Run vegetation" : "Run wear"}</button><button className="wear-secondary" disabled={!canAdvance} onClick={() => advance(false)} title={repeatedSliding ? "Run one complete bite cycle" : fixedJaw ? "Pull one vegetation increment without moving the jaw" : "Advance one closure increment"}><SkipForward size={16} />{repeatedSliding ? "One bite" : "Step"}</button></div>}
-            {setupStarted && !running && <button className={complete ? "wear-primary full" : "wear-secondary full"} onClick={() => {
-              if (lastReduced) setContactMetric(lastReduced.reducedFood === "bundle" ? "foodWear" : "directWear");
-              setContactPick(null); showPanel("display");
-            }}>{lastReduced ? "Inspect wear by source" : "Inspect worn surfaces"} <ChevronRight size={14}/></button>}
-            {hasResettableRun && <button className="wear-text-button" disabled={locked} onClick={() => prepare(true)}><RotateCcw size={13} />Reset to unworn teeth</button>}
+            <label className="wear-field"><span>{repeatedSliding ? "Per-bite closure limit" : "Preset stopping point"}</span><select value={stopMode} disabled={locked || !!lastReduced} onChange={e => setStopMode(e.target.value as "contact" | "total")}><option value="contact">Distance beyond initial {gaussianPrepared ? "direct" : "first"} contact</option><option value="total">Total closure from prepared pose</option></select></label>
+              <p className="wear-note">This sets the motion-preview range and the maximum closing travel. A configured force, torque or contact limit can reverse the bite sooner.</p>
+              {(!Number.isFinite(depth) || depth <= 0) && <p className="wear-warning">Enter a closure distance greater than zero.</p>}
+            </details>}
+            {fixedJaw ? <details className="wear-run-details"><summary>Vegetation pull increment</summary>
+              <NumberField label="Pull increment" value={pullDistance} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setPullDistance} />
+              <p className="wear-note">Both toothrows stay at their current pose{snapshot ? ` (${format(closure, 3)} ${unit} closure)` : " after grid preparation"}. Only vegetation advances. The stopping distance includes any vegetation already pulled in this run; increase it to continue.</p>
+              <p className="wear-note">Set the band and bundle size in Sideways vegetation settings so vegetation slides against the teeth. Existing tooth-to-tooth wear is preserved; fixed-jaw pulls add vegetation wear only.</p>
+              {!validRun && <p className="wear-warning">Use positive, finite pull distances and valid vegetation settings in Setup.</p>}
+            </details> : <details className="wear-run-details"><summary>Increments and wear allocation</summary>
+            {!repeatedSliding && <NumberField label={hinged ? "Increment · rear arc" : "Closure increment"} value={step} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setStep} />}
+            {!reducedFood && <div className="wear-share"><div><span>Wear allocation</span><strong>{share}% upper / {100 - share}% lower</strong></div><input aria-label="Upper wear percentage" type="range" min={0} max={100} step={5} value={share} disabled={locked || closure > 0} onChange={e => setShare(Number(e.target.value))} /><div className="wear-range-labels"><span>Lower only</span><span>Equal</span><span>Upper only</span></div></div>}
+            <p className="wear-note">{reducedFood ? "Direct wear is split equally between the two rows. In the leaf-bundle mode, food abrasion follows loaded sliding on each face." : slidingWear ? `${hinged ? "Closure measures travel at the rear lower tooth." : "Closure measures upper-row travel along −Y."} The wear allocation sets each row’s share of permanent abrasion.` : hinged ? "Each lower tooth travels an arc about the same joint. The stop distance and increment measure travel at the rear tooth. Farther teeth travel farther per degree. The wear share divides overlapping material along each contact arc." : "The upper translates along −Y. At direct contact, the wear share divides the overlap along Y between the two teeth. A 50/50 split removes equal depths while both have material."}</p>
+            {gaussianPrepared && <p className="wear-note">{hinged ? "The stopping reference and contact area use direct contact along the same arc. Wear from neighboring arcs can begin earlier." : "The stopping reference and projected contact area measure direct same-cell contact. Gaussian neighboring-cell wear can begin earlier."}</p>}
+            </details>}
+          </section>
+
+          <section className="wear-section" hidden={panel !== "setup" || !original || fixedJaw} aria-label="Tooth contact setup">
+            <h2>Tooth contact and wear <Layers3 size={15}/></h2>
             {!fixedJaw && <details className="wear-run-details"><summary>{reducedFood ? "Bite torque and contact stiffness" : "Tooth contact and sliding wear"}</summary>
                 {!reducedFood && <label className="wear-check"><input type="checkbox" checked={slidingWear} disabled={locked} onChange={event => {
                   selectSlidingWear(event.target.checked, jawMotion);
@@ -1385,7 +1403,7 @@ export function WearApp() {
                     {biteStop === "force" && <>
                       <NumberField label="Target bite force" value={forceStop.targetForce} min={0} step="any" suffix="N" disabled={locked} onChange={value => setForceStop(s => ({ ...s, targetForce: value }))} />
                       <NumberField label="Normal contact stiffness" value={forceStop.contactStiffness} min={0} step="any" suffix={`N/${unit}³`} disabled={locked} onChange={value => setForceStop(s => ({ ...s, contactStiffness: value }))} />
-                      <p className="wear-note">Each contact contributes its surface area × normal indentation × stiffness. The jaw reopens when their sum reaches the target, closure reaches the limit below, or a contacting layer reaches its full thickness. Force and stiffness are experimental settings.</p>
+                      <p className="wear-note">Each contact contributes its surface area × normal indentation × stiffness. The jaw reopens when their sum reaches the target, closure reaches the configured limit, or a contacting layer reaches its full thickness. Force and stiffness are experimental settings.</p>
                     </>}
                     {torqueSelected && <>
                       <NumberField label="Hinge torque on the modeled side" value={torqueNm} min={0} step="any" suffix="N·m" disabled={locked || !!lastReduced} onChange={setTorqueNm} />
@@ -1453,6 +1471,72 @@ export function WearApp() {
                   : (contactSpread > 0 || !hinged && (chipThickness > 0 || vegetationEnabled)) && <p className="wear-note">Enabling sliding wear switches to direct contact and turns off Gaussian spread, chipping and vegetation for this run.</p>}
                 {slidingWear && !repeatedSliding && snapshot?.slidingWear && !dirty && <p className="wear-note">Maximum contact indentation at this pose <strong>{format(snapshot.slidingMaxDeflection, 4)} {unit}</strong></p>}
               </details>}
+            {forceError && <p className="wear-warning">{forceError}</p>}
+          </section>
+
+          <section className="wear-section wear-vegetation-section" hidden={panel !== "setup" || !original || !translationalGrid || slidingWear}>
+            <details className="wear-run-details" key={fixedJaw ? "fixed" : "closing"}>
+              <summary>{fixedJaw ? "Sideways vegetation settings" : vegetationEnabled ? "Sideways vegetation · enabled" : "Add sideways vegetation"}</summary>
+            {!fixedJaw && <label className="wear-check"><input type="checkbox" checked={vegetationEnabled} disabled={vegetationLocked} onChange={e => setVegetationEnabled(e.target.checked)} /> Enable sideways branch stripping</label>}
+            <p className="wear-note">Pulled branches abrade surfaces where they slide along a tooth, including areas beyond direct tooth contact.</p>
+            {translationalGrid && vegetationEnabled && <>
+              <label className="wear-field"><span>Vegetation path</span><select value={vegetationPathMode} disabled={vegetationLocked} onChange={e => setVegetationPathMode(e.target.value as "straight" | "flexible")}><option value="flexible">Flexible around teeth</option><option value="straight">Straight sliding paths</option></select></label>
+              <label className="wear-field"><span>Pull direction</span><select value={vegetationDirection} disabled={vegetationLocked} onChange={e => setVegetationDirection(e.target.value as VegetationDirection)}><option value="+x">+X · left to right in front view</option><option value="-x">−X · right to left in front view</option><option value="+z">+Z · toward the front view</option><option value="-z">−Z · away from the front view</option></select></label>
+              <div className="wear-field-pair"><NumberField label="Incoming band centre Y" value={vegetationCenterY} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationCenterY} /><NumberField label="Incoming thickness" value={vegetationThickness} min={0.001} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationThickness} /></div>
+              <NumberField label="Stream thickness · bundle diameter" value={vegetationStreamThickness} min={0} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationStreamThickness} />
+              <p className="wear-note">The band distributes bundle centres; each bundle extends half its diameter beyond its path. A bundle can slide against several teeth, including both rows at once. Wider bundles need wider gaps; diameter stays fixed while bending. Use 0 for the original thin paths.</p>
+              {vegetationPathMode === "flexible" && <><NumberField label="Bend reach" value={vegetationBendReach} min={0} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationBendReach} /><p className="wear-note">Total vertical and sideways detour allowed, including return to the band at the exit. Paths need an open way through. Bends use column-pitch steps; less than one pitch gives straight paths.</p></>}
+              <div className="wear-field-pair"><NumberField label="Abrasion per pull distance" value={abrasionRate} min={0.000001} step="any" suffix="u/u" disabled={vegetationLocked} onChange={setAbrasionRate} />{!fixedJaw && <NumberField label="Pull per closure distance" value={pullPerClosure} min={0} step="any" suffix="u/u" disabled={vegetationLocked} onChange={setPullPerClosure} />}</div>
+              <p className="wear-note">The entrance and exit band stay at this world Y. {fixedJaw ? "The jaw stays fixed while vegetation is pulled to the total distance set in Run." : "Closure combines tooth contact wear with vegetation pulls at the ratio above; use 0 for manual pulls only."}</p>
+              {!validVegetation && <p className="wear-warning">Enter a finite band centre, positive band thickness and abrasion rate, and nonnegative bundle diameter, bend reach, and pull-to-closure ratio.</p>}
+              <p className="wear-note wear-vegetation-model">Recession is continuous; route detail still follows the column pitch. Paths that cannot reach the exit add no abrasion. No branch forces or tension are solved. Surface colors show the latest wear type; measurements separate both sources. Settings lock after the first vegetation pull; reset to change them.</p>
+            </>}
+            </details>
+          </section>
+
+          <section className="wear-section" hidden={panel !== "setup" || !original}>
+              {!hinged && (chipThickness > 0 || (snapshot?.chipThickness ?? 0) > 0) && <div className="wear-fixed-preparation">
+                <p>This setup uses thin-wall chipping, which cannot run with vegetation. Rebuilding turns chipping off and resets wear to the unworn setup.</p>
+                <button className="wear-secondary full" disabled={!original || locked || !validSetup || !validCrownSpacing || !validContactSpread || !validStartingGap || !Number.isFinite(spacing) || spacing <= 0} onClick={() => prepare(false, true)}>Rebuild for fixed-jaw vegetation</button>
+              </div>}
+            {validCrownSpacing && <button className="wear-primary full" disabled={locked} onClick={() => showPanel("run")}>Continue to Run <ChevronRight size={15} /></button>}
+          </section>
+
+          {panel === "run" && !original && <section className="wear-section"><h2>Run a simulation</h2>
+            <p className="wear-note">{busy ? status : "Load a pair of tooth rows before choosing how to wear them."}</p>
+            {!busy && <button className="wear-primary full" onClick={() => showPanel("setup")}>Choose tooth rows <ChevronRight size={14} /></button>}
+          </section>}
+          <section className="wear-section wear-jaw-section" hidden={panel !== "run" || !original} aria-labelledby="run-heading">
+            <h2 id="run-heading">Run simulation <Play size={16} /></h2>
+            <p className="wear-note">Bite model: <strong>{reducedFood === "bundle" ? reducedFoodLaw==="effective"?"Effective food contact + direct tooth wear":"Connected leaf bundle · diagnostic" : reducedFood === "dry" ? "Direct tooth wear only (no food)" : "Standard tooth wear"}</strong></p>
+            <button type="button" className="wear-text-button" onClick={() => showPanel("setup")}>Edit motion and wear settings in Setup <ChevronRight size={13}/></button>
+            <p className="wear-note">{fixedJaw ? "Jaw held fixed" : `${hinged ? "Lower-jaw hinge" : "Translation along Y"} · ${format(depth, 3)} ${unit} ${stopMode === "contact" ? "past initial contact" : "maximum closure"}`}</p>
+            <div>
+              {repeatedSliding && <NumberField label="Number of bites" value={slidingBiteCount} min={1} step="1" suffix="bites" disabled={locked} onChange={setSlidingBiteCount} />}
+              {fixedJaw && <NumberField label="Total pull distance" value={pullTarget} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setPullTarget} />}
+            </div>
+            {reducedFood && <p className="wear-note">The lower jaw reopens at {format(torqueNm, 2)} N·m or the closure limit. Each bite starts on the worn teeth.</p>}
+            {repeatedSliding && (!Number.isSafeInteger(slidingBiteCount) || slidingBiteCount < 1) && <p className="wear-warning">Enter a positive whole number of bites.</p>}
+            {!fixedJaw && (!Number.isFinite(depth) || depth <= 0) && <p className="wear-warning">Enter a closure distance greater than zero.</p>}
+            {fixedJaw && (!Number.isFinite(pullTarget) || pullTarget <= 0) && <p className="wear-warning">Enter a pull distance greater than zero.</p>}
+            {repeatedSliding && forceError && <p className="wear-warning">{forceError}</p>}
+            {hinged && !validHinge && <p className="wear-warning">Check the hinge distance and vertical offset in Setup → Jaw motion.</p>}
+            {dirty && snapshot && <p className="wear-warning">Prepare the grid to apply edited settings, or reset to restore the last prepared settings.</p>}
+            {snapshot && (repeatedSliding ? slidingBiteCount < slidingBitesDone : fixedJaw ? pullTarget < cumulativePull - 1e-8 : target < closure - 1e-8) && <p className="wear-warning">Reset the run to use a stopping point before the current {repeatedSliding ? "bite count" : fixedJaw ? "cumulative pull distance" : "closure"}.</p>}
+            {original && canPrepare && (!snapshot || dirty)
+              ? <button className="wear-primary full" onClick={() => prepare()}><Layers3 size={14} />Prepare wear grid</button>
+              : (!original || !snapshot || dirty) && !busy && <button className="wear-secondary full wear-setup-link" onClick={() => showPanel("setup")}><Layers3 size={14} />{!original ? "Load teeth in Setup" : "Review settings in Setup"}<ChevronRight size={13} /></button>}
+            {((snapshot && !dirty && !complete) || running) && <div className="wear-run-buttons"><button className="wear-primary" disabled={running ? false : !canAdvance} onClick={() => running ? pause() : advance(true)}>{running ? <Pause size={16} /> : <Play size={16} />}{running ? "Pause" : repeatedSliding ? "Run bites" : fixedJaw ? "Run vegetation" : "Run wear"}</button><button className="wear-secondary" disabled={!canAdvance} onClick={() => advance(false)} title={repeatedSliding ? "Run one complete bite cycle" : fixedJaw ? "Pull one vegetation increment without moving the jaw" : "Advance one closure increment"}><SkipForward size={16} />{repeatedSliding ? "One bite" : "Step"}</button></div>}
+            {setupStarted && !running && <button className={complete ? "wear-primary full" : "wear-secondary full"} onClick={() => {
+              if (lastReduced) setContactMetric(lastReduced.reducedFood === "bundle" ? "foodWear" : "directWear");
+              setContactPick(null); showPanel("display");
+            }}>{lastReduced ? "Inspect wear by source" : "Inspect worn surfaces"} <ChevronRight size={14}/></button>}
+            {hasResettableRun && <button className="wear-text-button" disabled={locked} onClick={() => prepare(true)}><RotateCcw size={13} />Reset to unworn teeth</button>}
+            {!fixedJaw && !repeatedSliding && snapshot && closure < first && <button className="wear-text-button" disabled={!canAdvance} onClick={contactJump}>Move to initial {gaussianPrepared ? "direct-contact" : "first-contact"} closure <ChevronRight size={12} /></button>}
+            {translationalGrid && vegetationEnabled && !slidingWear && !fixedJaw && <details className="wear-run-details"><summary>Manual vegetation pull</summary>
+              {!fixedJaw && <div className="wear-manual-pull"><NumberField label="Manual pull distance" value={pullDistance} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setPullDistance} /><button className="wear-secondary full" disabled={!canPull} onClick={pullVegetation}><Leaf size={14} /> Pull vegetation at current pose</button></div>}
+              <p className="wear-note">Pull vegetation at the current jaw position without advancing closure. Set the band and material in Setup; view paths and wear in Inspect.</p>
+            </details>}
                 {lastReduced?.foodRoutingLimited && <p className="wear-warning" role="status"><strong>Food/contact model limit.</strong> The incomplete bite was discarded without adding wear or increasing the bite count. Earlier completed wear remains available in Inspect and export. The failed trial does not establish a physical jam or tear. Reset before running more bites.</p>}
                 {lastReduced?.foodPackingContact&&<p className="wear-note" role="status">Dense retained food stopped this bite; {format(lastReduced.foodPackingContact.peakProjectedPressureMPa,3)} MPa peak projected pressure. Fragment escape remains unresolved; this rigid residual-thickness limit is not a calibrated plant strength.</p>}
                 {lastReduced && <details className="wear-run-details"><summary>Bite loads and wear totals</summary>
@@ -1491,42 +1575,6 @@ export function WearApp() {
                   {lastSlidingBite.waferUpperVolume !== undefined && <div><dt>Food abrasion · last bite</dt><dd>{format(lastSlidingBite.waferUpperVolume + (lastSlidingBite.waferLowerVolume ?? 0), 5)} mm³</dd></div>}
                   {lastSlidingBite.cumulativeWaferUpperVolume !== undefined && <div><dt>Food abrasion · upper / lower, all bites</dt><dd>{format(lastSlidingBite.cumulativeWaferUpperVolume, 5)} / {format(lastSlidingBite.cumulativeWaferLowerVolume ?? 0, 5)} mm³</dd></div>}
                 </dl></details>}
-              {hinged && <details className="wear-run-details"><summary>Hinge position &amp; motion preview</summary><fieldset className="wear-pose wear-hinge-panel">
-                <legend>Hinge position</legend>
-                <div className="wear-field-pair">
-                  <NumberField label="Rear tooth to hinge · X" value={hingeDistance} min={0.001} step="any" suffix={unit} disabled={locked || setupStarted} onChange={value => {
-                    setHingeDistance(value); invalidateSetup("Hinge position changed. Prepare the grid to apply it.");
-                  }} />
-                  <NumberField label="Vertical offset · Y" value={hingeOffset} step="any" suffix={unit} disabled={locked || setupStarted} onChange={value => {
-                    setHingeOffset(value); invalidateSetup("Hinge height changed. Prepare the grid to apply it.");
-                  }} />
-                </div>
-                {panel === "run" && previewPose && !wantsWaferPreview && !activeBundle && <HingeMotionControls pose={previewPose} fraction={motionFraction} onFraction={setMotionFraction}
-                  unit={unit} prepared={!!preparedStroke} worn={hasWornSurfaces} lastPeak={preparedStroke?.slidingBites?.peakClosure} />}
-                <p className="wear-note">X measures straight back from {crownRows || !info ? "the rear lower crown center" : "the estimated rear end of the lower mesh at occlusal height"}. Its default is 10 cm for millimetre-scale teeth. Positive Y raises the joint at that X position.</p>
-                {!validHinge && <p className="wear-warning">Enter a positive hinge distance and a finite vertical offset.</p>}
-                <label className="wear-check"><input type="checkbox" checked={showHinge} onChange={event => { setShowHinge(event.target.checked); if (event.target.checked) setFitKey(k => k + 1); }} /> Show hinge guides</label>
-                {showHinge && <p className="wear-note">Blue guides show X and Y in the setup pose. The gold radius follows the rear tooth.</p>}
-                {!viewingMotion && hingeFrame && snapshot && <p className="wear-note">Lower jaw rotation from setup <strong>{format(hingeFrame.angleDegrees, 2)}°</strong></p>}
-              </fieldset></details>}
-              {hinged && !slidingWear && <details className="wear-run-details"><summary>Contact footprint</summary>{spreadControl}</details>}
-              {!hinged && (chipThickness > 0 || (snapshot?.chipThickness ?? 0) > 0) && <div className="wear-fixed-preparation">
-                <p>This setup uses thin-wall chipping, which cannot run with vegetation. Rebuilding turns chipping off and resets wear to the unworn setup.</p>
-                <button className="wear-secondary full" disabled={!original || locked || !validSetup || !validCrownSpacing || !validContactSpread || !validStartingGap || !Number.isFinite(spacing) || spacing <= 0} onClick={() => prepare(false, true)}>Rebuild for fixed-jaw vegetation</button>
-              </div>}
-            {fixedJaw ? <details className="wear-run-details"><summary>Vegetation pull increment</summary>
-              <NumberField label="Pull increment" value={pullDistance} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setPullDistance} />
-              <p className="wear-note">Both toothrows stay at their current pose{snapshot ? ` (${format(closure, 3)} ${unit} closure)` : " after grid preparation"}. Only vegetation advances. The stopping distance includes any vegetation already pulled in this run; increase it to continue.</p>
-              <p className="wear-note">Set the band and bundle size below so vegetation slides against the teeth. Existing tooth-to-tooth wear is preserved; fixed-jaw pulls add vegetation wear only.</p>
-              {!validRun && <p className="wear-warning">Use positive, finite pull distances and valid vegetation settings below.</p>}
-            </details> : <details className="wear-run-details"><summary>{reducedFood ? "Closure reference and wear allocation" : "Closure and wear allocation"}</summary>
-            <label className="wear-field"><span>{repeatedSliding ? "Per-bite closure limit" : "Preset stopping point"}</span><select value={stopMode} disabled={locked || !!lastReduced} onChange={e => setStopMode(e.target.value as "contact" | "total")}><option value="contact">Distance beyond initial {gaussianPrepared ? "direct" : "first"} contact</option><option value="total">Total closure from prepared pose</option></select></label>
-            {!repeatedSliding && <NumberField label={hinged ? "Increment · rear arc" : "Closure increment"} value={step} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setStep} />}
-            {!reducedFood && <div className="wear-share"><div><span>Wear allocation</span><strong>{share}% upper / {100 - share}% lower</strong></div><input aria-label="Upper wear percentage" type="range" min={0} max={100} step={5} value={share} disabled={locked || closure > 0} onChange={e => setShare(Number(e.target.value))} /><div className="wear-range-labels"><span>Lower only</span><span>Equal</span><span>Upper only</span></div></div>}
-            <p className="wear-note">{reducedFood ? "Direct wear is split equally between the two rows. In the leaf-bundle mode, food abrasion follows loaded sliding on each face." : slidingWear ? `${hinged ? "Closure measures travel at the rear lower tooth." : "Closure measures upper-row travel along −Y."} The wear allocation sets each row’s share of permanent abrasion.` : hinged ? "Each lower tooth travels an arc about the same joint. The stop distance and increment measure travel at the rear tooth. Farther teeth travel farther per degree. The wear share divides overlapping material along each contact arc." : "The upper translates along −Y. At direct contact, the wear share divides the overlap along Y between the two teeth. A 50/50 split removes equal depths while both have material."}</p>
-            {gaussianPrepared && <p className="wear-note">{hinged ? "The stopping reference and contact area use direct contact along the same arc. Wear from neighboring arcs can begin earlier." : "The stopping reference and projected contact area measure direct same-cell contact. Gaussian neighboring-cell wear can begin earlier."}</p>}
-            {!repeatedSliding && snapshot && closure < first && <button className="wear-text-button" disabled={!canAdvance} onClick={contactJump}>Move to initial {gaussianPrepared ? "direct-contact" : "first-contact"} closure <ChevronRight size={12} /></button>}
-            </details>}
           </section>
 
           {panel !== "setup" && reducedFood === "bundle" && original && <section className="wear-section wear-food-section" aria-label="Food bundle visualization">
@@ -1546,20 +1594,8 @@ export function WearApp() {
             </>}
           </section>}
 
-          <section className="wear-section wear-vegetation-section" hidden={panel !== "run" || !original || !translationalGrid || slidingWear}>
-            <details className="wear-run-details" key={fixedJaw ? "fixed" : "closing"}>
-              <summary>{fixedJaw ? "Sideways vegetation settings" : vegetationEnabled ? "Sideways vegetation · enabled" : "Add sideways vegetation"}</summary>
-            {!fixedJaw && <label className="wear-check"><input type="checkbox" checked={vegetationEnabled} disabled={vegetationLocked} onChange={e => setVegetationEnabled(e.target.checked)} /> Enable sideways branch stripping</label>}
-            <p className="wear-note">Pulled branches abrade surfaces where they slide along a tooth, including areas beyond direct tooth contact.</p>
-            {translationalGrid && vegetationEnabled && <>
-              <label className="wear-field"><span>Vegetation path</span><select value={vegetationPathMode} disabled={vegetationLocked} onChange={e => setVegetationPathMode(e.target.value as "straight" | "flexible")}><option value="flexible">Flexible around teeth</option><option value="straight">Straight sliding paths</option></select></label>
-              <label className="wear-field"><span>Pull direction</span><select value={vegetationDirection} disabled={vegetationLocked} onChange={e => setVegetationDirection(e.target.value as VegetationDirection)}><option value="+x">+X · left to right in front view</option><option value="-x">−X · right to left in front view</option><option value="+z">+Z · toward the front view</option><option value="-z">−Z · away from the front view</option></select></label>
-              <div className="wear-field-pair"><NumberField label="Incoming band centre Y" value={vegetationCenterY} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationCenterY} /><NumberField label="Incoming thickness" value={vegetationThickness} min={0.001} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationThickness} /></div>
-              <NumberField label="Stream thickness · bundle diameter" value={vegetationStreamThickness} min={0} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationStreamThickness} />
-              <p className="wear-note">The band distributes bundle centres; each bundle extends half its diameter beyond its path. A bundle can slide against several teeth, including both rows at once. Wider bundles need wider gaps; diameter stays fixed while bending. Use 0 for the original thin paths.</p>
-              {vegetationPathMode === "flexible" && <><NumberField label="Bend reach" value={vegetationBendReach} min={0} step="any" suffix={unit} disabled={vegetationLocked} onChange={setVegetationBendReach} /><p className="wear-note">Total vertical and sideways detour allowed, including return to the band at the exit. Paths need an open way through. Bends use column-pitch steps; less than one pitch gives straight paths.</p></>}
-              <div className="wear-field-pair"><NumberField label="Abrasion per pull distance" value={abrasionRate} min={0.000001} step="any" suffix="u/u" disabled={vegetationLocked} onChange={setAbrasionRate} />{!fixedJaw && <NumberField label="Pull per closure distance" value={pullPerClosure} min={0} step="any" suffix="u/u" disabled={vegetationLocked} onChange={setPullPerClosure} />}</div>
-              <p className="wear-note">The entrance and exit band stay at this world Y. {fixedJaw ? "The jaw stays fixed while vegetation is pulled to the total distance above." : "Closure combines tooth contact wear with vegetation pulls at the ratio above; use 0 for manual pulls only."}</p>
+          <section className="wear-section wear-vegetation-section" hidden={panel !== "display" || !original || !translationalGrid || slidingWear || !vegetationEnabled}>
+            <details className="wear-run-details"><summary>Vegetation paths and wear</summary>
               <label className="wear-check"><input type="checkbox" checked={showVegetation} onChange={e => setShowVegetation(e.target.checked)} /> Show incoming band & {vegetationPathMode === "flexible" ? "bend reach" : "pull direction"}</label>
               {showVegetation && vegetationPathMode === "flexible" && <p className="wear-note">Solid outline: incoming band. Dashed outline: possible bend range. Arrows show pull direction, not individual paths.</p>}
               <div className="wear-path-display">
@@ -1574,13 +1610,8 @@ export function WearApp() {
                 </div>}
                 <p className="wear-note">Yellow paths follow computed routes; translucent sleeves show bundle diameter. Magenta marks all sliding contacts, including simultaneous contact with both rows. Contacts use conservative grid cells and may appear beyond a sleeve; finer column pitch improves precision. Green records vegetation wear already removed. Previewing does not wear the teeth.</p>
               </div>
-              {!fixedJaw && <div className="wear-manual-pull"><NumberField label="Manual pull distance" value={pullDistance} min={0.001} step="any" suffix={unit} disabled={locked} onChange={setPullDistance} /><button className="wear-secondary full" disabled={!canPull} onClick={pullVegetation}><Leaf size={14} /> Pull vegetation at current pose</button></div>}
-              <p className="wear-note">Every pull adds proportional recession at sliding contacts, including pulls smaller than the column pitch. {fixedJaw ? "Run or step vegetation using the fixed-jaw controls above." : "A manual pull holds the jaws fixed; choose Hold jaw fixed above for a continuous vegetation-only run."}</p>
-              {!validVegetation && <p className="wear-warning">Enter a finite band centre, positive band thickness and abrasion rate, and nonnegative bundle diameter, bend reach, and pull-to-closure ratio.</p>}
               {snapshot && <dl className="wear-vegetation-metrics"><div className="wear-contact-measurement"><dt>Tooth contact · upper removed</dt><dd>{format(snapshot.contactRemovedUpperVolume)} {unit}³</dd></div><div className="wear-contact-measurement"><dt>Tooth contact · lower removed</dt><dd>{format(snapshot.contactRemovedLowerVolume)} {unit}³</dd></div><div className="wear-vegetation-measurement"><dt>Vegetation · upper removed</dt><dd>{format(snapshot.vegetation.removedUpperVolume)} {unit}³</dd></div><div><dt>Vegetation · lower removed</dt><dd>{format(snapshot.vegetation.removedLowerVolume)} {unit}³</dd></div><div><dt>Cumulative pull</dt><dd>{format(snapshot.vegetation.pullDistance, 3)} {unit}</dd></div><div><dt>Nominal recession</dt><dd>{format(snapshot.vegetation.effectiveRecession, 3)} {unit}</dd></div></dl>}
               <p className="wear-note">Total volume loss is geometric; the contact/vegetation split is estimated within each integration interval.</p>
-              <p className="wear-note wear-vegetation-model">Recession is continuous; route detail still follows the column pitch. Paths that cannot reach the exit add no abrasion. No branch forces or tension are solved. Surface colors show the latest wear type; measurements separate both sources. Settings lock after the first vegetation pull; reset to change them.</p>
-            </>}
             </details>
           </section>
 
@@ -1606,7 +1637,7 @@ export function WearApp() {
                 : "Click a colored cell to see how much each source removed from the exposed surface. Each source uses one color scale across both rows."
                 : !displayedMap ? slidingForce
                 ? "Complete a bite to see pressure and sliding on the reopened teeth."
-                : "In Run, enable repeated sliding bites and choose total contact force or one-sided hinge torque as the reopening condition."
+                : "In Setup → Tooth contact and wear, enable repeated sliding bites and choose total contact force or one-sided hinge torque as the reopening condition."
                 : contactMetric === "repeats"
                 ? `Counts bites in the highest 10% of contact pressures with at most ${HEAD_ON_MAX_SLIP} ${unit} of sliding and at most ${100 * HEAD_ON_MAX_TANGENTIAL_SHARE}% tangential travel while loaded. The latest pressure cutoff was ${format(displayedMap.pressureCutoff, 3)} N/${unit}². This descriptive count is recorded independently of the pressure wear rule.`
                 : contactMetric === "pressureWear"
@@ -1622,9 +1653,10 @@ export function WearApp() {
               }} /> Show unloaded worn surfaces</label>
               <p className="wear-note">Inspect permanent wear with the elastic compression released. Hide one row to see the facets on the other. At the loaded jaw position, the relaxed surfaces can overlap.</p>
             </>}
-            {panel === "display" && lastReduced && previewPose && !activeBundle && <details className="wear-options"><summary>Preview the last bite</summary>
-              <HingeMotionControls pose={previewPose} fraction={motionFraction} onFraction={setMotionFraction}
-                unit={unit} prepared worn={hasWornSurfaces} lastPeak={lastReduced.peakClosure} />
+            {panel === "display" && preparedStroke && previewPose && !activeBundle && <details className="wear-options"><summary>Jaw motion preview</summary>
+              <HingeMotionControls pose={previewPose} fraction={motionFraction} onFraction={previewHingeMotion}
+                unit={unit} prepared worn={hasWornSurfaces} lastPeak={preparedStroke.slidingBites?.peakClosure} />
+              {wantsWaferPreview && <p className="wear-note">Using the hinge controls exits the wafer preview without changing wear.</p>}
             </details>}
             <details className="wear-options"><summary>Lighting and shading</summary>
               <label className="wear-field"><span>Surface shading</span><select value={shading} onChange={e => setShading(e.target.value as WearShading)}><option value="basic">Basic · soft shape lighting</option><option value="relief">Relief · directional lighting</option><option value="studio">Soft studio · original lighting</option></select></label>
@@ -1647,9 +1679,9 @@ export function WearApp() {
             {panel === "display" && setupExportControls}
             </>}
           </section>
-          <section className="wear-section wear-performance" hidden={panel !== "run" || !original}>
-            <details className="wear-compute wear-options"><summary>Computation &amp; performance</summary>
-              <label className="wear-field"><span>Computation</span><select value={compute.preference} disabled={locked || traceLoading || compute.backend === "initializing"} onChange={e => changeCompute(e.target.value as ComputePreference)}><option value="auto">Automatic · GPU when available</option><option value="cpu">CPU reference</option></select></label>
+          <section className="wear-section wear-performance" hidden={(panel !== "run" && panel !== "setup") || !original}>
+            <details className="wear-compute wear-options"><summary>{panel === "setup" ? "Advanced computation" : "Performance"}</summary>
+              {panel === "setup" && <label className="wear-field"><span>Computation</span><select value={compute.preference} disabled={locked || traceLoading || compute.backend === "initializing"} onChange={e => changeCompute(e.target.value as ComputePreference)}><option value="auto">Automatic · GPU when available</option><option value="cpu">CPU reference</option></select></label>}
               <div className={`wear-compute-status ${compute.backend}`} role="status" aria-live="polite">
                 <strong>{computeSwitching || compute.backend === "initializing" ? <><LoaderCircle size={11} className="spin" /> Checking compute backend…</> : compute.backend === "webgpu" ? "GPU + CPU" : compute.preference === "cpu" ? "CPU reference" : "CPU fallback"}</strong>
                 {!computeSwitching && compute.backend !== "initializing" && <>
@@ -1659,7 +1691,7 @@ export function WearApp() {
                 </>}
               </div>
               {timings && <div className="wear-compute-timings"><span>Last geometry update</span><dl><div><dt>Solve</dt><dd>{duration(timings.solveMs)}</dd></div><div><dt>Surfaces</dt><dd>{duration(timings.meshMs)}</dd></div><div><dt>Paths</dt><dd>{duration(timings.previewMs)}</dd></div></dl></div>}
-              <p className="wear-note">Switch while idle to compare backends. The current worn geometry is preserved.</p>
+              <p className="wear-note">{panel === "setup" ? "Switch while idle to compare backends. The current worn geometry is preserved." : "Change the compute backend in Setup → Advanced computation."}</p>
             </details>
           </section>
         </aside>

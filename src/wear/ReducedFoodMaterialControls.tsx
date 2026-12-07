@@ -24,7 +24,7 @@ export function ReducedFoodMaterialControls({value, onChange, disabled, started,
       <p className="wear-note" id={description}>{help}</p>
     </div>;
   }
-  return <details className="wear-run-details" open>
+  return <details className="wear-run-details">
     <summary>Material properties</summary>
     <p className="wear-note">These properties apply to all three fresh leaf pieces and both tooth rows. Values are saved with the run settings.</p>
     {field("abrasionCoefficientMm2PerN", "Abrasiveness · wear coefficient", "mm²/N",
